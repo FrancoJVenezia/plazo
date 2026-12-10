@@ -1,47 +1,57 @@
+use crate::anim::{ease_out_cubic, AnimEngine};
 use crate::gdi::{
     create_app_icon, create_ui_font, draw_text, GpCanvas, MemCanvas, UiBrush, UiFont,
 };
-use crate::layout::{scale, AppLayout, HitTarget, Rect};
-use crate::model::{FilterView, Horizon, ThemeMode, TodoStore};
+use crate::layout::{scale, AppLayout, HitTarget, SectionKind};
+use crate::model::{parse_smart_input, FilterView, Horizon, TaskStatus, ThemeMode, TodoStore};
 use crate::storage::{load_state, resolve_data_path, save_state};
 use crate::theme::{Color, Theme};
 use std::path::PathBuf;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, EndPaint, GetDC, IntersectClipRect, InvalidateRect, MonitorFromRect,
-    ReleaseDC, RestoreDC, SaveDC, ScreenToClient, SetBkColor, SetTextColor, DT_CENTER, DT_LEFT,
-    DT_RIGHT, HDC, MONITOR_DEFAULTTONULL, PAINTSTRUCT, SRCCOPY,
+    ReleaseDC, RestoreDC, SaveDC, SetBkColor, SetTextColor, DT_CENTER, DT_LEFT, DT_RIGHT, HDC,
+    MONITOR_DEFAULTTONULL, PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE,
-    VK_MENU, VK_RETURN, VK_TAB,
+    GetFocus, GetKeyState, SetCapture, SetFocus, ReleaseCapture, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MoveWindow, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW,
-    CS_VREDRAW, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HICON, IDC_ARROW, IDC_HAND, MSG,
-    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_SETFONT, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN,
+    DispatchMessageW, FindWindowW, GetClientRect, GetMessageW, GetParent, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic, KillTimer,
+    LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
+    ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HICON, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLEAR,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CUT, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_PASTE, WM_RBUTTONDOWN, WM_SETFONT,
+    WM_SETFOCUS, WM_SETTEXT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN,
     WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
+const ID_EDIT_TITLE: usize = 101;
+const ID_EDIT_INLINE: usize = 103;
+const TIMER_ANIM: usize = 1;
 const EM_SETSEL: u32 = 0x00B1;
+const EN_CHANGE: u16 = 0x0300;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-const ID_EDIT_TITLE: usize = 101;
-const ID_EDIT_WHEN: usize = 102;
-const ID_EDIT_INLINE: usize = 103;
+#[link(name = "user32")]
+extern "system" {
+    fn HideCaret(hwnd: HWND) -> i32;
+    fn ShowCaret(hwnd: HWND) -> i32;
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -74,6 +84,10 @@ fn is_alt_down() -> bool {
     unsafe { (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 }
 }
 
+fn is_shift_down() -> bool {
+    unsafe { (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 }
+}
+
 struct DragState {
     task_id: u64,
     start_x: i32,
@@ -98,8 +112,8 @@ impl Fonts {
         let s = |d: i32| scale(d, dpi);
         Self {
             dpi,
-            title: create_ui_font(s(22), 700, false),
-            section: create_ui_font(s(14), 600, false),
+            title: create_ui_font(s(21), 700, false),
+            section: create_ui_font(s(12), 600, false),
             body: create_ui_font(s(15), 400, false),
             body_strike: create_ui_font(s(15), 400, true),
             small: create_ui_font(s(12), 400, false),
@@ -119,21 +133,22 @@ struct AppController {
     brush_surface: UiBrush,
 
     edit_title: HWND,
-    edit_when: HWND,
     edit_inline: HWND,
     orig_proc_title: WNDPROC,
-    orig_proc_when: WNDPROC,
     orig_proc_inline: WNDPROC,
 
+    input_text: String,
+    manual_horizon: Option<Horizon>,
     editing_task_id: Option<u64>,
     inline_cancelling: bool,
+    selected_task_id: Option<u64>,
 
-    scroll_short: i32,
-    scroll_medium: i32,
     hover_target: Option<HitTarget>,
     tracking_mouse: bool,
     drag: Option<DragState>,
 
+    anim: AnimEngine,
+    timer_active: bool,
     layout: AppLayout,
 }
 
@@ -143,7 +158,8 @@ impl AppController {
         let fonts = Fonts::new(dpi);
         let brush_input = UiBrush::new(theme.input_bg);
         let brush_surface = UiBrush::new(theme.surface);
-        let layout = AppLayout::compute(860, 620, dpi, &store, 0, 0);
+        let anim = AnimEngine::new(&store);
+        let layout = AppLayout::compute(560, 680, dpi, &store, 0, "Auto · Pronto", false);
 
         Self {
             hwnd,
@@ -155,24 +171,49 @@ impl AppController {
             brush_input,
             brush_surface,
             edit_title: std::ptr::null_mut(),
-            edit_when: std::ptr::null_mut(),
             edit_inline: std::ptr::null_mut(),
             orig_proc_title: None,
-            orig_proc_when: None,
             orig_proc_inline: None,
+            input_text: String::new(),
+            manual_horizon: None,
             editing_task_id: None,
             inline_cancelling: false,
-            scroll_short: 0,
-            scroll_medium: 0,
+            selected_task_id: None,
             hover_target: None,
             tracking_mouse: false,
             drag: None,
+            anim,
+            timer_active: false,
             layout,
         }
     }
 
     fn save(&self) {
         let _ = save_state(&self.data_path, &self.store.state);
+    }
+
+    fn ensure_anim_timer(&mut self) {
+        if !self.timer_active && !self.hwnd.is_null() {
+            self.anim.reset_clock();
+            unsafe {
+                SetTimer(self.hwnd, TIMER_ANIM, 16, None);
+            }
+            self.timer_active = true;
+        }
+    }
+
+    fn live_chip_info(&self) -> (String, Horizon, bool) {
+        let parsed = parse_smart_input(&self.input_text, self.manual_horizon);
+        let h = parsed.horizon;
+        let is_manual = self.manual_horizon.is_some();
+        let label = if !parsed.when_label.is_empty() {
+            format!("{} · {}", h.label(), parsed.when_label)
+        } else if is_manual {
+            h.label().to_string()
+        } else {
+            format!("Auto · {}", h.label())
+        };
+        (label, h, is_manual || !parsed.when_label.is_empty())
     }
 
     fn refresh_theme(&mut self) {
@@ -182,7 +223,6 @@ impl AppController {
         apply_dwm_dark_mode(self.hwnd, self.theme.mode == ThemeMode::Dark);
         unsafe {
             InvalidateRect(self.edit_title, std::ptr::null(), 1);
-            InvalidateRect(self.edit_when, std::ptr::null(), 1);
             InvalidateRect(self.edit_inline, std::ptr::null(), 1);
         }
     }
@@ -193,77 +233,43 @@ impl AppController {
             GetClientRect(self.hwnd, &mut rc);
         }
         let w = (rc.right - rc.left).max(320);
-        let h = (rc.bottom - rc.top).max(240);
+        let h = (rc.bottom - rc.top).max(260);
 
         if self.fonts.dpi != self.dpi {
             self.fonts = Fonts::new(self.dpi);
             unsafe {
                 SendMessageW(self.edit_title, WM_SETFONT, self.fonts.body.0 as usize, 1);
-                SendMessageW(self.edit_when, WM_SETFONT, self.fonts.small.0 as usize, 1);
                 SendMessageW(self.edit_inline, WM_SETFONT, self.fonts.body.0 as usize, 1);
             }
         }
 
-        // First pass to know max_scroll, then clamp and recompute if clamped
-        let layout = AppLayout::compute(
-            w,
-            h,
-            self.dpi,
-            &self.store,
-            self.scroll_short,
-            self.scroll_medium,
-        );
-        let mut clamped = false;
-        for col in &layout.columns {
-            if layout.two_columns {
-                match col.horizon {
-                    Horizon::Short => {
-                        let c = self.scroll_short.clamp(0, col.max_scroll);
-                        if c != self.scroll_short {
-                            self.scroll_short = c;
-                            clamped = true;
-                        }
-                    }
-                    Horizon::Medium => {
-                        let c = self.scroll_medium.clamp(0, col.max_scroll);
-                        if c != self.scroll_medium {
-                            self.scroll_medium = c;
-                            clamped = true;
-                        }
-                    }
-                }
-            } else {
-                let s_ref = match self.store.state.active_view {
-                    FilterView::Medium => &mut self.scroll_medium,
-                    _ => &mut self.scroll_short,
-                };
-                let c = (*s_ref).clamp(0, col.max_scroll);
-                if c != *s_ref {
-                    *s_ref = c;
-                    clamped = true;
-                }
-            }
-        }
+        let (chip_text, _, _) = self.live_chip_info();
+        let has_text = !self.input_text.trim().is_empty();
+        let scroll_i = self.anim.scroll_current.round() as i32;
 
-        self.layout = if clamped {
-            AppLayout::compute(
+        let mut layout = AppLayout::compute(w, h, self.dpi, &self.store, scroll_i, &chip_text, has_text);
+
+        let clamped_target = self.anim.scroll_target.clamp(0.0, layout.max_scroll as f32);
+        self.anim.scroll_target = clamped_target;
+        let clamped_cur = self.anim.scroll_current.clamp(0.0, layout.max_scroll as f32);
+        if (clamped_cur - self.anim.scroll_current).abs() > 0.5 {
+            self.anim.scroll_current = clamped_cur;
+            layout = AppLayout::compute(
                 w,
                 h,
                 self.dpi,
                 &self.store,
-                self.scroll_short,
-                self.scroll_medium,
-            )
-        } else {
-            layout
-        };
+                clamped_cur.round() as i32,
+                &chip_text,
+                has_text,
+            );
+        }
 
-        // Position child EDIT controls
+        self.layout = layout;
+
         unsafe {
             let tr = self.layout.edit_title_rect;
             MoveWindow(self.edit_title, tr.x, tr.y, tr.w, tr.h, 1);
-            let wr = self.layout.edit_when_rect;
-            MoveWindow(self.edit_when, wr.x, wr.y, wr.w, wr.h, 1);
 
             if let Some(tid) = self.editing_task_id {
                 if let Some(row) = self.layout.rows.iter().find(|r| r.task_id == tid) {
@@ -290,25 +296,46 @@ impl AppController {
         }
     }
 
-    fn submit_composer(&mut self) {
-        let title = get_edit_text(self.edit_title);
-        let when = get_edit_text(self.edit_when);
-        if self.store.add_task(&title, &when, self.store.state.add_horizon).is_some() {
+    fn cycle_manual_horizon(&mut self) {
+        self.manual_horizon = match self.manual_horizon {
+            None => Some(Horizon::Short),
+            Some(Horizon::Short) => Some(Horizon::Medium),
+            Some(Horizon::Medium) => None,
+        };
+        self.recompute_layout();
+        self.ensure_anim_timer();
+        self.invalidate();
+    }
+
+    fn submit_composer(&mut self, start_doing: bool) {
+        let raw = get_edit_text(self.edit_title);
+        if let Some(id) = self
+            .store
+            .add_task_smart(&raw, self.manual_horizon, start_doing)
+        {
+            self.anim.on_task_added(id, false);
+            self.input_text.clear();
+            self.manual_horizon = None;
             set_edit_text(self.edit_title, "");
-            set_edit_text(self.edit_when, "");
-            // Ensure user sees the newly added task if filtered to the other horizon
-            match (self.store.state.active_view, self.store.state.add_horizon) {
-                (FilterView::Short, Horizon::Medium) | (FilterView::Medium, Horizon::Short) => {
-                    self.store.state.active_view = FilterView::Both;
+            unsafe {
+                InvalidateRect(self.edit_title, std::ptr::null(), 1);
+            }
+
+            if !start_doing {
+                if let Some(t) = self.store.find_task(id) {
+                    match (self.store.state.active_view, t.horizon) {
+                        (FilterView::Soon, Horizon::Medium)
+                        | (FilterView::Later, Horizon::Short) => {
+                            self.store.state.active_view = FilterView::All;
+                        }
+                        _ => {}
+                    }
                 }
-                _ => {}
             }
-            match self.store.state.add_horizon {
-                Horizon::Short => self.scroll_short = 0,
-                Horizon::Medium => self.scroll_medium = 0,
-            }
+            self.anim.scroll_target = 0.0;
             self.save();
             self.recompute_layout();
+            self.ensure_anim_timer();
             self.invalidate();
         }
         unsafe {
@@ -361,7 +388,7 @@ impl AppController {
             ShowWindow(self.edit_inline, SW_HIDE);
             SetFocus(self.edit_title);
         }
-        if self.store.edit_task(tid, &raw, "") {
+        if self.store.edit_task_smart(tid, &raw) {
             self.save();
             self.recompute_layout();
         }
@@ -381,6 +408,28 @@ impl AppController {
         }
     }
 
+    fn move_selection(&mut self, dir: i32) {
+        if self.layout.rows.is_empty() {
+            self.selected_task_id = None;
+            return;
+        }
+        let ids: Vec<u64> = self.layout.rows.iter().map(|r| r.task_id).collect();
+        let next = match self.selected_task_id.and_then(|id| ids.iter().position(|&x| x == id)) {
+            Some(pos) => {
+                if dir < 0 {
+                    if pos == 0 { None } else { Some(ids[pos - 1]) }
+                } else {
+                    Some(ids[(pos + 1).min(ids.len() - 1)])
+                }
+            }
+            None => {
+                if dir > 0 { Some(ids[0]) } else { Some(*ids.last().unwrap()) }
+            }
+        };
+        self.selected_task_id = next;
+        self.invalidate();
+    }
+
     fn handle_global_shortcut(&mut self, vk: u32) -> bool {
         let ctrl = is_ctrl_down();
         let alt = is_alt_down();
@@ -388,14 +437,16 @@ impl AppController {
         if ctrl && !alt && vk <= 255 {
             match vk as u8 {
                 b'1' => {
-                    self.store.state.add_horizon = Horizon::Short;
-                    self.save();
+                    self.manual_horizon = Some(Horizon::Short);
+                    self.recompute_layout();
+                    self.ensure_anim_timer();
                     self.invalidate();
                     return true;
                 }
                 b'2' => {
-                    self.store.state.add_horizon = Horizon::Medium;
-                    self.save();
+                    self.manual_horizon = Some(Horizon::Medium);
+                    self.recompute_layout();
+                    self.ensure_anim_timer();
                     self.invalidate();
                     return true;
                 }
@@ -410,6 +461,7 @@ impl AppController {
                     self.store.state.show_completed = !self.store.state.show_completed;
                     self.save();
                     self.recompute_layout();
+                    self.ensure_anim_timer();
                     self.invalidate();
                     return true;
                 }
@@ -420,6 +472,7 @@ impl AppController {
                     return true;
                 }
                 b'N' | b'L' => {
+                    self.selected_task_id = None;
                     unsafe {
                         SetFocus(self.edit_title);
                     }
@@ -429,6 +482,7 @@ impl AppController {
                     if self.store.undo() {
                         self.save();
                         self.recompute_layout();
+                        self.ensure_anim_timer();
                         self.invalidate();
                     }
                     return true;
@@ -439,20 +493,16 @@ impl AppController {
 
         if alt && !ctrl && vk <= 255 {
             let new_view = match vk as u8 {
-                b'1' => Some(FilterView::Both),
-                b'2' => Some(FilterView::Short),
-                b'3' => Some(FilterView::Medium),
+                b'1' => Some(FilterView::All),
+                b'2' => Some(FilterView::Soon),
+                b'3' => Some(FilterView::Later),
                 _ => None,
             };
             if let Some(v) = new_view {
                 self.store.state.active_view = v;
-                if v == FilterView::Short {
-                    self.store.state.add_horizon = Horizon::Short;
-                } else if v == FilterView::Medium {
-                    self.store.state.add_horizon = Horizon::Medium;
-                }
                 self.save();
                 self.recompute_layout();
+                self.ensure_anim_timer();
                 self.invalidate();
                 return true;
             }
@@ -461,74 +511,68 @@ impl AppController {
         false
     }
 
-    fn compute_drop_slot(&self, px: i32, py: i32) -> Option<(Horizon, usize, i32, Rect)> {
+    fn compute_drop_slot(&self, px: i32, py: i32) -> Option<(TaskStatus, Horizon, usize, i32)> {
         if !self.layout.body_rect.contains(px, py) {
             return None;
         }
 
-        let target_horizon = if self.layout.two_columns {
-            self.layout
-                .columns
-                .iter()
-                .find(|c| c.bounds.contains(px, py))
-                .map(|c| c.horizon)
-                .unwrap_or(Horizon::Short)
-        } else {
-            // Find closest section header above py
-            let mut chosen = self
-                .layout
-                .section_headers
-                .first()
-                .map(|s| s.horizon)
-                .unwrap_or(Horizon::Short);
-            for sh in &self.layout.section_headers {
-                if py >= sh.rect.y {
-                    chosen = sh.horizon;
-                }
+        let mut chosen_section = SectionKind::Short;
+        for sh in &self.layout.section_headers {
+            if py >= sh.rect.y {
+                chosen_section = sh.kind;
             }
-            chosen
+        }
+        // If no sections exist yet or above first section
+        if let Some(first) = self.layout.section_headers.first() {
+            if py < first.rect.y {
+                chosen_section = first.kind;
+            }
+        }
+
+        let (target_status, target_horizon) = match chosen_section {
+            SectionKind::Doing => (TaskStatus::Doing, Horizon::Short),
+            SectionKind::Short => (TaskStatus::Todo, Horizon::Short),
+            SectionKind::Medium => (TaskStatus::Todo, Horizon::Medium),
         };
 
-        let col_bounds = self
-            .layout
-            .columns
-            .iter()
-            .find(|c| c.horizon == target_horizon || !self.layout.two_columns)
-            .map(|c| c.bounds)
-            .unwrap_or(self.layout.body_rect);
-
-        let pending_rows: Vec<&crate::layout::TaskRowLayout> = self
+        let bucket_rows: Vec<&crate::layout::TaskRowLayout> = self
             .layout
             .rows
             .iter()
-            .filter(|r| !r.done && r.horizon == target_horizon)
+            .filter(|r| {
+                r.status == target_status
+                    && (target_status == TaskStatus::Doing || r.horizon == target_horizon)
+            })
             .collect();
 
-        if pending_rows.is_empty() {
-            let y = self
-                .layout
-                .section_headers
-                .iter()
-                .find(|s| s.horizon == target_horizon)
-                .map(|s| s.rect.bottom() + scale(6, self.dpi))
-                .unwrap_or(col_bounds.y + scale(36, self.dpi));
-            return Some((target_horizon, 0, y, col_bounds));
+        if bucket_rows.is_empty() {
+            return Some((target_status, target_horizon, 0, self.layout.body_rect.y + scale(30, self.dpi)));
         }
 
-        for (idx, r) in pending_rows.iter().enumerate() {
-            let mid_y = r.row_rect.y + r.row_rect.h / 2;
-            if py < mid_y {
-                return Some((target_horizon, idx, r.row_rect.y - scale(3, self.dpi), col_bounds));
+        for (idx, r) in bucket_rows.iter().enumerate() {
+            let mid = r.row_rect.y + r.row_rect.h / 2;
+            if py < mid {
+                return Some((target_status, target_horizon, idx, r.row_rect.y - scale(2, self.dpi)));
             }
         }
-
-        let last = pending_rows.last().unwrap();
+        let last = bucket_rows.last().unwrap();
         Some((
+            target_status,
             target_horizon,
-            pending_rows.len(),
-            last.row_rect.bottom() + scale(3, self.dpi),
-            col_bounds,
+            bucket_rows.len(),
+            last.row_rect.bottom() + scale(2, self.dpi),
         ))
+    }
+
+    fn hovered_task_id(&self) -> Option<u64> {
+        match self.hover_target {
+            Some(HitTarget::TaskCheckbox(id))
+            | Some(HitTarget::TaskToggleDoing(id))
+            | Some(HitTarget::TaskSwapHorizon(id))
+            | Some(HitTarget::TaskDelete(id))
+            | Some(HitTarget::TaskBody(id)) => Some(id),
+            _ => None,
+        }
     }
 
     fn paint(&self, hdc: HDC) {
@@ -557,77 +601,67 @@ impl AppController {
             DT_LEFT,
         );
 
-        // Pending count pill
-        let pending_total = self.store.pending_count();
-        let pill_label = if pending_total == 1 {
-            "1 pendiente".to_string()
-        } else {
-            format!("{} pendientes", pending_total)
-        };
-        let cp = self.layout.count_pill_rect;
-        gp.fill_rounded_rect(
-            cp.x as f32,
-            cp.y as f32,
-            cp.w as f32,
-            cp.h as f32,
-            s(12) as f32,
-            t.surface,
-        );
-        draw_text(
-            mem.hdc,
-            self.fonts.small.0,
-            &pill_label,
-            cp.x + s(6),
-            cp.y,
-            cp.right() - s(6),
-            cp.bottom(),
-            t.text_muted,
-            DT_CENTER,
-        );
+        if let Some(cp) = self.layout.count_pill_rect {
+            let cnt_str = format!("{}", self.store.active_count());
+            gp.fill_rounded_rect(
+                cp.x as f32,
+                cp.y as f32,
+                cp.w as f32,
+                cp.h as f32,
+                s(11) as f32,
+                t.surface,
+            );
+            draw_text(
+                mem.hdc,
+                self.fonts.small.0,
+                &cnt_str,
+                cp.x,
+                cp.y,
+                cp.right(),
+                cp.bottom(),
+                t.text_muted,
+                DT_CENTER,
+            );
+        }
 
-        // Segmented view tabs
-        let seg_x = self.layout.tab_both_rect.x - s(3);
-        let seg_y = self.layout.tab_both_rect.y - s(3);
-        let seg_w = self.layout.tab_medium_rect.right() - self.layout.tab_both_rect.x + s(6);
-        let seg_h = self.layout.tab_both_rect.h + s(6);
-        gp.fill_and_stroke_rounded_rect(
-            seg_x as f32,
-            seg_y as f32,
-            seg_w as f32,
-            seg_h as f32,
+        // Animated sliding filter tab pill
+        let target_tab = self.layout.tab_rect_for(self.store.state.active_view);
+        let tab_x = if self.anim.tab_initialized {
+            self.anim.tab_x
+        } else {
+            target_tab.x as f32
+        };
+        let tab_w = if self.anim.tab_initialized {
+            self.anim.tab_w
+        } else {
+            target_tab.w as f32
+        };
+        gp.fill_rounded_rect(
+            tab_x,
+            target_tab.y as f32,
+            tab_w,
+            target_tab.h as f32,
             s(8) as f32,
-            t.surface,
-            t.border,
-            1.0,
+            t.surface_hover,
         );
 
         for (view, rect, label) in [
-            (FilterView::Both, self.layout.tab_both_rect, "Todo"),
-            (FilterView::Short, self.layout.tab_short_rect, "Corto"),
-            (FilterView::Medium, self.layout.tab_medium_rect, "Mediano"),
+            (FilterView::All, self.layout.tab_all_rect, "Todo"),
+            (FilterView::Soon, self.layout.tab_soon_rect, "Pronto"),
+            (FilterView::Later, self.layout.tab_later_rect, "Más adelante"),
         ] {
             let active = self.store.state.active_view == view;
             let hovered = self.hover_target == Some(HitTarget::ViewTab(view));
-            if active {
+            if !active && hovered {
                 gp.fill_rounded_rect(
                     rect.x as f32,
                     rect.y as f32,
                     rect.w as f32,
                     rect.h as f32,
-                    s(6) as f32,
-                    t.surface_hover,
-                );
-            } else if hovered {
-                gp.fill_rounded_rect(
-                    rect.x as f32,
-                    rect.y as f32,
-                    rect.w as f32,
-                    rect.h as f32,
-                    s(6) as f32,
-                    Color::rgba(t.surface_hover.r, t.surface_hover.g, t.surface_hover.b, 140),
+                    s(8) as f32,
+                    t.surface.with_alpha(150),
                 );
             }
-            let text_col = if active { t.text } else { t.text_muted };
             draw_text(
                 mem.hdc,
                 if active { self.fonts.pill.0 } else { self.fonts.small.0 },
@@ -636,60 +670,24 @@ impl AppController {
                 rect.y,
                 rect.right(),
                 rect.bottom(),
-                text_col,
+                if active { t.text } else { t.text_muted },
                 DT_CENTER,
             );
         }
 
-        // Show completed toggle pill
-        let sc = self.layout.show_completed_rect;
-        let sc_hovered = self.hover_target == Some(HitTarget::ToggleCompleted);
-        let sc_bg = if self.store.state.show_completed {
-            t.surface_hover
-        } else if sc_hovered {
-            t.surface_hover
-        } else {
-            t.surface
-        };
-        gp.fill_and_stroke_rounded_rect(
-            sc.x as f32,
-            sc.y as f32,
-            sc.w as f32,
-            sc.h as f32,
-            s(8) as f32,
-            sc_bg,
-            t.border,
-            1.0,
-        );
-        draw_text(
-            mem.hdc,
-            self.fonts.small.0,
-            "Hechas",
-            sc.x,
-            sc.y,
-            sc.right(),
-            sc.bottom(),
-            if self.store.state.show_completed {
-                t.text
-            } else {
-                t.text_muted
-            },
-            DT_CENTER,
-        );
-
         // Theme toggle button
         let tb = self.layout.theme_btn_rect;
         let tb_hovered = self.hover_target == Some(HitTarget::ToggleTheme);
-        gp.fill_and_stroke_rounded_rect(
-            tb.x as f32,
-            tb.y as f32,
-            tb.w as f32,
-            tb.h as f32,
-            s(8) as f32,
-            if tb_hovered { t.surface_hover } else { t.surface },
-            t.border,
-            1.0,
-        );
+        if tb_hovered {
+            gp.fill_rounded_rect(
+                tb.x as f32,
+                tb.y as f32,
+                tb.w as f32,
+                tb.h as f32,
+                s(8) as f32,
+                t.surface_hover,
+            );
+        }
         let tcx = (tb.x + tb.w / 2) as f32;
         let tcy = (tb.y + tb.h / 2) as f32;
         match t.mode {
@@ -697,274 +695,239 @@ impl AppController {
             ThemeMode::Light => gp.draw_moon_icon(tcx, tcy, s(8) as f32, t.text_muted, 1.6),
         }
 
-        // Composer card
+        // Composer pill
         let comp = self.layout.composer_rect;
-        let focused_hwnd = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
-        let composer_focused = focused_hwnd == self.edit_title || focused_hwnd == self.edit_when;
+        let border_col = t.border.lerp(t.border_focus, self.anim.composer_focus);
         gp.fill_and_stroke_rounded_rect(
             comp.x as f32,
             comp.y as f32,
             comp.w as f32,
             comp.h as f32,
-            s(12) as f32,
+            s(14) as f32,
             t.input_bg,
-            if composer_focused { t.border_focus } else { t.border },
-            if composer_focused { 1.5 } else { 1.0 },
+            border_col,
+            1.0 + self.anim.composer_focus * 0.5,
         );
 
-        // Vertical divider between title and when inputs
-        gp.fill_rounded_rect(
-            self.layout.divider_x as f32,
-            (comp.y + s(12)) as f32,
-            1.0,
-            (comp.h - s(24)) as f32,
-            0.0,
-            t.border,
-        );
-
-        // Horizon selector inside composer
-        let cs = self.layout.comp_short_rect;
-        let cm = self.layout.comp_medium_rect;
-        gp.fill_and_stroke_rounded_rect(
-            (cs.x - s(2)) as f32,
-            (cs.y - s(2)) as f32,
-            (cm.right() - cs.x + s(4)) as f32,
-            (cs.h + s(4)) as f32,
-            s(8) as f32,
-            t.bg,
-            t.border,
-            1.0,
-        );
-
-        for (h, rect, accent, bg_pill, txt_pill) in [
-            (
-                Horizon::Short,
-                cs,
-                t.short_accent,
-                t.short_pill_bg,
-                t.short_pill_text,
-            ),
-            (
-                Horizon::Medium,
-                cm,
-                t.medium_accent,
-                t.medium_pill_bg,
-                t.medium_pill_text,
-            ),
-        ] {
-            let active = self.store.state.add_horizon == h;
-            let hovered = self.hover_target == Some(HitTarget::ComposerHorizon(h));
-            if active {
-                gp.fill_and_stroke_rounded_rect(
-                    rect.x as f32,
-                    rect.y as f32,
-                    rect.w as f32,
-                    rect.h as f32,
-                    s(6) as f32,
-                    bg_pill,
-                    accent,
-                    1.0,
-                );
-            } else if hovered {
-                gp.fill_rounded_rect(
-                    rect.x as f32,
-                    rect.y as f32,
-                    rect.w as f32,
-                    rect.h as f32,
-                    s(6) as f32,
-                    t.surface_hover,
-                );
-            }
-            draw_text(
-                mem.hdc,
-                if active { self.fonts.pill.0 } else { self.fonts.small.0 },
-                h.short_label(),
-                rect.x,
-                rect.y,
-                rect.right(),
-                rect.bottom(),
-                if active { txt_pill } else { t.text_muted },
-                DT_CENTER,
-            );
-        }
-
-        // Add button
-        let ab = self.layout.add_btn_rect;
-        let ab_hovered = self.hover_target == Some(HitTarget::AddButton);
-        let accent = match self.store.state.add_horizon {
-            Horizon::Short => t.short_accent,
-            Horizon::Medium => t.medium_accent,
-        };
-        let ab_bg = if ab_hovered {
-            Color::rgb(
-                accent.r.saturating_add(16),
-                accent.g.saturating_add(16),
-                accent.b.saturating_add(16),
-            )
-        } else {
-            accent
-        };
-        gp.fill_rounded_rect(
-            ab.x as f32,
-            ab.y as f32,
-            ab.w as f32,
-            ab.h as f32,
-            s(8) as f32,
-            ab_bg,
-        );
-        let btn_text_color = Color::rgb(0x11, 0x14, 0x18);
+        let plus_col = t.text_muted.lerp(t.text, self.anim.composer_focus * 0.6);
         gp.draw_plus_icon(
-            (ab.x + s(17)) as f32,
-            (ab.y + ab.h / 2) as f32,
+            (self.layout.plus_icon_rect.x + self.layout.plus_icon_rect.w / 2) as f32,
+            (self.layout.plus_icon_rect.y + self.layout.plus_icon_rect.h / 2) as f32,
             s(5) as f32,
-            btn_text_color,
-            1.8,
+            plus_col,
+            1.7,
+        );
+
+        // Live smart horizon chip
+        let (chip_label, chip_horizon, chip_active) = self.live_chip_info();
+        let cc = self.layout.composer_chip_rect;
+        let chip_hov = self.hover_target == Some(HitTarget::ComposerChip);
+        let (chip_bg, chip_txt, chip_border) = if chip_active || chip_hov {
+            match chip_horizon {
+                Horizon::Short => (t.short_pill_bg, t.short_pill_text, t.short_accent.with_alpha(130)),
+                Horizon::Medium => (t.medium_pill_bg, t.medium_pill_text, t.medium_accent.with_alpha(130)),
+            }
+        } else {
+            (t.surface, t.text_muted, t.border)
+        };
+        gp.fill_and_stroke_rounded_rect(
+            cc.x as f32,
+            cc.y as f32,
+            cc.w as f32,
+            cc.h as f32,
+            s(14) as f32,
+            chip_bg,
+            chip_border,
+            1.0,
         );
         draw_text(
             mem.hdc,
             self.fonts.pill.0,
-            "Agregar",
-            ab.x + s(24),
-            ab.y,
-            ab.right() - s(6),
-            ab.bottom(),
-            btn_text_color,
+            &chip_label,
+            cc.x + s(8),
+            cc.y,
+            cc.right() - s(8),
+            cc.bottom(),
+            chip_txt,
             DT_CENTER,
         );
 
-        // Body area (clipped so scrolling never bleeds over header/composer/footer)
+        // Return submit button (when text present)
+        if self.layout.add_btn_rect.w > 0 {
+            let ab = self.layout.add_btn_rect;
+            let ab_hov = self.hover_target == Some(HitTarget::AddButton);
+            let accent = match chip_horizon {
+                Horizon::Short => t.short_accent,
+                Horizon::Medium => t.medium_accent,
+            };
+            let alpha = (self.anim.submit_vis * 255.0).round().clamp(40.0, 255.0) as u8;
+            let btn_bg = if ab_hov {
+                accent
+            } else {
+                accent.with_alpha(alpha)
+            };
+            gp.fill_rounded_rect(
+                ab.x as f32,
+                ab.y as f32,
+                ab.w as f32,
+                ab.h as f32,
+                s(10) as f32,
+                btn_bg,
+            );
+            gp.draw_return_icon(
+                (ab.x + ab.w / 2) as f32,
+                (ab.y + ab.h / 2) as f32,
+                s(6) as f32,
+                Color::rgb(0x10, 0x13, 0x18),
+                1.8,
+            );
+        }
+
+        // Scrollable task stream (clipped)
         let saved_dc = unsafe { SaveDC(mem.hdc) };
         unsafe {
             let b = self.layout.body_rect;
-            IntersectClipRect(mem.hdc, b.x - s(2), b.y, b.right() + s(2), b.bottom());
-        }
-
-        // Column divider in 2-column mode
-        if self.layout.two_columns && self.layout.columns.len() == 2 {
-            let mid_x = (self.layout.columns[0].bounds.right() + self.layout.columns[1].bounds.x) / 2;
-            gp.fill_rounded_rect(
-                mid_x as f32,
-                self.layout.body_rect.y as f32,
-                1.0,
-                self.layout.body_rect.h as f32,
-                0.0,
-                t.border,
-            );
+            IntersectClipRect(mem.hdc, b.x - s(4), b.y, b.right() + s(4), b.bottom());
         }
 
         // Section headers
         for sh in &self.layout.section_headers {
-            let dot_col = match sh.horizon {
-                Horizon::Short => t.short_accent,
-                Horizon::Medium => t.medium_accent,
+            if sh.rect.bottom() < self.layout.body_rect.y
+                || sh.rect.y > self.layout.body_rect.bottom()
+            {
+                continue;
+            }
+            let (dot_col, label) = match sh.kind {
+                SectionKind::Doing => (t.doing_accent, "EN CURSO"),
+                SectionKind::Short => (t.short_accent, "PRONTO"),
+                SectionKind::Medium => (t.medium_accent, "MÁS ADELANTE"),
             };
-            let dot_r = s(4) as f32;
             gp.fill_circle(
                 (sh.rect.x + s(6)) as f32,
                 (sh.rect.y + sh.rect.h / 2) as f32,
-                dot_r,
+                s(3) as f32,
                 dot_col,
             );
             draw_text(
                 mem.hdc,
                 self.fonts.section.0,
-                sh.horizon.label(),
-                sh.rect.x + s(18),
+                label,
+                sh.rect.x + s(16),
                 sh.rect.y,
-                sh.rect.right() - s(44),
+                sh.rect.right() - s(36),
                 sh.rect.bottom(),
-                t.text,
+                t.text_muted,
                 DT_LEFT,
             );
-            let cnt_str = format!("{}", sh.pending_count);
+            let cnt_str = format!("{}", sh.count);
             draw_text(
                 mem.hdc,
                 self.fonts.small.0,
                 &cnt_str,
-                sh.rect.right() - s(40),
+                sh.rect.right() - s(32),
                 sh.rect.y,
                 sh.rect.right() - s(4),
                 sh.rect.bottom(),
                 t.text_muted,
                 DT_RIGHT,
             );
-
-            if sh.pending_count == 0 {
-                let empty_msg = match sh.horizon {
-                    Horizon::Short => "Sin tareas a corto plazo. Ej: Sacar a Mora @Hoy",
-                    Horizon::Medium => "Sin tareas a mediano plazo. Ej: Libros para enero @Enero",
-                };
-                let ey = sh.rect.bottom() + s(8);
-                gp.stroke_rounded_rect(
-                    sh.rect.x as f32,
-                    ey as f32,
-                    sh.rect.w as f32,
-                    s(46) as f32,
-                    s(10) as f32,
-                    t.border,
-                    1.0,
-                );
-                draw_text(
-                    mem.hdc,
-                    self.fonts.small.0,
-                    empty_msg,
-                    sh.rect.x + s(12),
-                    ey,
-                    sh.rect.right() - s(12),
-                    ey + s(46),
-                    t.text_muted,
-                    DT_CENTER,
-                );
-            }
         }
 
-        // Completed section headers
-        for ch in &self.layout.completed_headers {
-            let lbl = format!("Completadas ({})", ch.count);
-            draw_text(
-                mem.hdc,
-                self.fonts.small.0,
-                &lbl,
-                ch.rect.x + s(4),
-                ch.rect.y,
-                ch.clear_rect.x - s(8),
-                ch.rect.bottom(),
-                t.text_muted,
-                DT_LEFT,
+        // Empty state
+        if let Some(er) = self.layout.empty_rect {
+            gp.stroke_rounded_rect(
+                er.x as f32,
+                er.y as f32,
+                er.w as f32,
+                er.h as f32,
+                s(14) as f32,
+                t.border,
+                1.0,
             );
-            let clear_hovered =
-                self.hover_target == Some(HitTarget::ClearCompleted(Some(ch.horizon)));
-            if clear_hovered {
-                gp.fill_rounded_rect(
-                    ch.clear_rect.x as f32,
-                    ch.clear_rect.y as f32,
-                    ch.clear_rect.w as f32,
-                    ch.clear_rect.h as f32,
-                    s(6) as f32,
-                    t.surface_hover,
-                );
-            }
             draw_text(
                 mem.hdc,
-                self.fonts.small.0,
-                "Limpiar",
-                ch.clear_rect.x,
-                ch.clear_rect.y,
-                ch.clear_rect.right(),
-                ch.clear_rect.bottom(),
-                if clear_hovered { t.danger } else { t.text_muted },
+                self.fonts.body.0,
+                "Todo despejado. Escribí arriba lo próximo que quieras recordar.",
+                er.x + s(16),
+                er.y,
+                er.right() - s(16),
+                er.bottom(),
+                t.text_muted,
                 DT_CENTER,
             );
         }
 
-        // Task rows
+        // Completed collapsible header
+        if let Some(ch) = &self.layout.completed_header {
+            if ch.rect.bottom() >= self.layout.body_rect.y
+                && ch.rect.y <= self.layout.body_rect.bottom()
+            {
+                let hov = self.hover_target == Some(HitTarget::ToggleCompletedSection);
+                if hov {
+                    gp.fill_rounded_rect(
+                        ch.rect.x as f32,
+                        ch.rect.y as f32,
+                        ch.rect.w as f32,
+                        ch.rect.h as f32,
+                        s(8) as f32,
+                        t.surface_hover.with_alpha(120),
+                    );
+                }
+                gp.draw_chevron(
+                    (ch.rect.x + s(10)) as f32,
+                    (ch.rect.y + ch.rect.h / 2) as f32,
+                    s(5) as f32,
+                    self.store.state.show_completed,
+                    t.text_muted,
+                    1.6,
+                );
+                let lbl = format!("Completadas ({})", ch.count);
+                draw_text(
+                    mem.hdc,
+                    self.fonts.small.0,
+                    &lbl,
+                    ch.rect.x + s(22),
+                    ch.rect.y,
+                    ch.clear_rect.x - s(8),
+                    ch.rect.bottom(),
+                    t.text_muted,
+                    DT_LEFT,
+                );
+                if self.store.state.show_completed {
+                    let clear_hov = self.hover_target == Some(HitTarget::ClearCompleted);
+                    if clear_hov {
+                        gp.fill_rounded_rect(
+                            ch.clear_rect.x as f32,
+                            ch.clear_rect.y as f32,
+                            ch.clear_rect.w as f32,
+                            ch.clear_rect.h as f32,
+                            s(6) as f32,
+                            t.surface_hover,
+                        );
+                    }
+                    draw_text(
+                        mem.hdc,
+                        self.fonts.small.0,
+                        "Limpiar",
+                        ch.clear_rect.x,
+                        ch.clear_rect.y,
+                        ch.clear_rect.right(),
+                        ch.clear_rect.bottom(),
+                        if clear_hov { t.danger } else { t.text_muted },
+                        DT_CENTER,
+                    );
+                }
+            }
+        }
+
+        // Task rows with smooth animations
         let dragging_id = self
             .drag
             .as_ref()
             .and_then(|d| if d.active { Some(d.task_id) } else { None });
+        let pulse = 0.5 + 0.5 * self.anim.doing_phase.sin();
 
         for r in &self.layout.rows {
-            // Skip rows completely outside body_rect
             if r.row_rect.bottom() < self.layout.body_rect.y
                 || r.row_rect.y > self.layout.body_rect.bottom()
             {
@@ -974,55 +937,110 @@ impl AppController {
                 continue;
             };
 
-            let is_dragged_source = dragging_id == Some(r.task_id);
-            let is_hovered = match self.hover_target {
-                Some(HitTarget::TaskCheckbox(id))
-                | Some(HitTarget::TaskSwap(id))
-                | Some(HitTarget::TaskEdit(id))
-                | Some(HitTarget::TaskDelete(id))
-                | Some(HitTarget::TaskBody(id)) => id == r.task_id,
-                _ => false,
-            };
+            let anim = self.anim.task_anim(r.task_id, r.status == TaskStatus::Done);
+            let appear_ease = ease_out_cubic(anim.appear);
+            let slide_y = ((1.0 - appear_ease) * s(10) as f32).round() as i32;
+            let row_y = r.row_rect.y + slide_y;
 
-            let row_bg = if is_dragged_source {
+            let is_dragged = dragging_id == Some(r.task_id);
+            let is_selected = self.selected_task_id == Some(r.task_id);
+            let is_doing = r.status == TaskStatus::Doing;
+            let is_done = r.status == TaskStatus::Done;
+
+            let base_bg = if is_doing {
+                t.doing_bg
+            } else {
                 t.bg
-            } else if is_hovered {
-                t.surface_hover
-            } else if r.done {
-                Color::rgba(t.surface.r, t.surface.g, t.surface.b, 140)
-            } else {
-                t.surface
             };
-            let row_border = if is_dragged_source {
-                t.border_focus
-            } else if is_hovered {
-                t.border_focus
+            let hover_bg = if is_doing {
+                t.doing_bg.lerp(t.surface_hover, 0.7)
             } else {
-                t.border
+                t.surface_hover
+            };
+            let row_bg = if is_dragged {
+                t.bg
+            } else {
+                base_bg.lerp(hover_bg, anim.hover.max(if is_selected { 0.7 } else { 0.0 }))
             };
 
-            gp.fill_and_stroke_rounded_rect(
-                r.row_rect.x as f32,
-                r.row_rect.y as f32,
-                r.row_rect.w as f32,
-                r.row_rect.h as f32,
-                s(10) as f32,
-                row_bg,
-                row_border,
-                1.0,
-            );
+            if is_doing {
+                let border_col = t
+                    .doing_accent
+                    .with_alpha((90.0 + pulse * 55.0) as u8);
+                gp.fill_and_stroke_rounded_rect(
+                    r.row_rect.x as f32,
+                    row_y as f32,
+                    r.row_rect.w as f32,
+                    r.row_rect.h as f32,
+                    s(12) as f32,
+                    row_bg,
+                    border_col,
+                    1.2,
+                );
+                // Left active accent bar
+                gp.fill_rounded_rect(
+                    (r.row_rect.x + s(2)) as f32,
+                    (row_y + s(10)) as f32,
+                    s(3) as f32,
+                    (r.row_rect.h - s(20)) as f32,
+                    1.5,
+                    t.doing_accent,
+                );
+            } else if anim.hover > 0.02 || is_selected || is_dragged {
+                let alpha = (anim.hover.max(if is_selected { 0.8 } else { 0.0 }) * 255.0) as u8;
+                gp.fill_rounded_rect(
+                    r.row_rect.x as f32,
+                    row_y as f32,
+                    r.row_rect.w as f32,
+                    r.row_rect.h as f32,
+                    s(12) as f32,
+                    row_bg.with_alpha(alpha),
+                );
+                if is_selected {
+                    gp.stroke_rounded_rect(
+                        r.row_rect.x as f32,
+                        row_y as f32,
+                        r.row_rect.w as f32,
+                        r.row_rect.h as f32,
+                        s(12) as f32,
+                        t.border_focus,
+                        1.0,
+                    );
+                }
+            }
 
             // Checkbox
             let cb = r.checkbox_rect;
             let cb_cx = (cb.x + cb.w / 2) as f32;
-            let cb_cy = (cb.y + cb.h / 2) as f32;
-            let cb_rad = (cb.w / 2 - s(2)) as f32;
-            let cb_hovered = self.hover_target == Some(HitTarget::TaskCheckbox(r.task_id));
-            if r.done {
-                gp.fill_circle(cb_cx, cb_cy, cb_rad, t.done_green);
-                gp.draw_checkmark(cb_cx, cb_cy, cb_rad * 1.15, Color::rgb(255, 255, 255), 2.0);
+            let cb_cy = (cb.y + slide_y + cb.h / 2) as f32;
+            let pop_scale = 1.0 + (anim.pop * std::f32::consts::PI).sin() * 0.18;
+            let cb_rad = (cb.w / 2 - s(2)) as f32 * pop_scale;
+            let cb_hov = self.hover_target == Some(HitTarget::TaskCheckbox(r.task_id));
+
+            if is_done || anim.check_t > 0.05 {
+                let fill_col = t.surface.lerp(t.done_green, anim.check_t);
+                gp.fill_circle(cb_cx, cb_cy, cb_rad, fill_col);
+                gp.draw_checkmark_progress(
+                    cb_cx,
+                    cb_cy,
+                    cb_rad * 1.15,
+                    Color::rgb(255, 255, 255),
+                    2.0,
+                    anim.check_t,
+                );
+            } else if is_doing {
+                let halo_r = cb_rad + s(2) as f32 * (0.4 + 0.6 * pulse);
+                gp.stroke_circle(
+                    cb_cx,
+                    cb_cy,
+                    halo_r,
+                    t.doing_accent.with_alpha((60.0 + pulse * 80.0) as u8),
+                    1.3,
+                );
+                gp.stroke_circle(cb_cx, cb_cy, cb_rad, t.doing_accent, 1.8);
+                gp.fill_circle(cb_cx, cb_cy, cb_rad * 0.36, t.doing_accent);
             } else {
-                let ring_col = if cb_hovered {
+                let ring_col = if cb_hov {
                     match r.horizon {
                         Horizon::Short => t.short_accent,
                         Horizon::Medium => t.medium_accent,
@@ -1033,30 +1051,32 @@ impl AppController {
                 gp.stroke_circle(cb_cx, cb_cy, cb_rad, ring_col, 1.6);
             }
 
-            // Task title (skip if inline editor is active on this row)
+            // Task title
             if self.editing_task_id != Some(r.task_id) {
-                let (font, col) = if r.done {
-                    (self.fonts.body_strike.0, t.text_done)
+                let title_col = if is_done {
+                    t.text_done
                 } else {
-                    (self.fonts.body.0, t.text)
+                    t.text.with_alpha((appear_ease * 255.0).round() as u8)
                 };
                 draw_text(
                     mem.hdc,
-                    font,
+                    if is_done { self.fonts.body_strike.0 } else { self.fonts.body.0 },
                     &task.title,
                     r.text_rect.x,
-                    r.text_rect.y,
+                    r.text_rect.y + slide_y,
                     r.text_rect.right(),
-                    r.text_rect.bottom(),
-                    col,
+                    r.text_rect.bottom() + slide_y,
+                    title_col,
                     DT_LEFT,
                 );
             }
 
             // When pill
             if let Some(wr) = r.when_rect {
-                let (pill_bg, pill_txt) = if r.done {
+                let (pill_bg, pill_txt) = if is_done {
                     (t.surface, t.text_done)
+                } else if is_doing {
+                    (t.doing_pill_bg, t.doing_pill_text)
                 } else {
                     match r.horizon {
                         Horizon::Short => (t.short_pill_bg, t.short_pill_text),
@@ -1065,7 +1085,7 @@ impl AppController {
                 };
                 gp.fill_rounded_rect(
                     wr.x as f32,
-                    wr.y as f32,
+                    (wr.y + slide_y) as f32,
                     wr.w as f32,
                     wr.h as f32,
                     s(11) as f32,
@@ -1076,100 +1096,119 @@ impl AppController {
                     self.fonts.pill.0,
                     &task.when_label,
                     wr.x + s(6),
-                    wr.y,
+                    wr.y + slide_y,
                     wr.right() - s(6),
-                    wr.bottom(),
+                    wr.bottom() + slide_y,
                     pill_txt,
                     DT_CENTER,
                 );
             }
 
-            // Action icons (subtle at rest, crisp on hover)
-            let swap_hov = self.hover_target == Some(HitTarget::TaskSwap(r.task_id));
-            let edit_hov = self.hover_target == Some(HitTarget::TaskEdit(r.task_id));
-            let del_hov = self.hover_target == Some(HitTarget::TaskDelete(r.task_id));
+            // Hover action buttons (fade in with anim.hover)
+            if anim.hover > 0.05 {
+                let a = (anim.hover * 255.0).round() as u8;
+                let doing_hov = self.hover_target == Some(HitTarget::TaskToggleDoing(r.task_id));
+                let swap_hov = self
+                    .hover_target
+                    .map(|ht| ht == HitTarget::TaskSwapHorizon(r.task_id))
+                    .unwrap_or(false);
+                let del_hov = self.hover_target == Some(HitTarget::TaskDelete(r.task_id));
 
-            if is_hovered || swap_hov || edit_hov || del_hov {
-                let swap_col = if swap_hov { t.text } else { t.text_muted };
-                let edit_col = if edit_hov { t.text } else { t.text_muted };
-                let del_col = if del_hov { t.danger } else { t.text_muted };
-
-                if swap_hov {
+                let d_rect = r.doing_rect;
+                if doing_hov {
                     gp.fill_rounded_rect(
-                        r.swap_rect.x as f32,
-                        r.swap_rect.y as f32,
-                        r.swap_rect.w as f32,
-                        r.swap_rect.h as f32,
-                        s(6) as f32,
+                        d_rect.x as f32,
+                        (d_rect.y + slide_y) as f32,
+                        d_rect.w as f32,
+                        d_rect.h as f32,
+                        s(7) as f32,
                         t.surface,
                     );
                 }
-                if edit_hov {
-                    gp.fill_rounded_rect(
-                        r.edit_rect.x as f32,
-                        r.edit_rect.y as f32,
-                        r.edit_rect.w as f32,
-                        r.edit_rect.h as f32,
-                        s(6) as f32,
-                        t.surface,
+                let d_col = if doing_hov { t.doing_accent } else { t.text_muted.with_alpha(a) };
+                if is_doing {
+                    gp.draw_pause_icon(
+                        (d_rect.x + d_rect.w / 2) as f32,
+                        (d_rect.y + slide_y + d_rect.h / 2) as f32,
+                        s(5) as f32,
+                        d_col,
+                        1.6,
+                    );
+                } else {
+                    gp.draw_play_icon(
+                        (d_rect.x + d_rect.w / 2) as f32,
+                        (d_rect.y + slide_y + d_rect.h / 2) as f32,
+                        s(5) as f32,
+                        d_col,
+                        1.5,
                     );
                 }
+
+                if let Some(sw) = r.swap_rect {
+                    if swap_hov {
+                        gp.fill_rounded_rect(
+                            sw.x as f32,
+                            (sw.y + slide_y) as f32,
+                            sw.w as f32,
+                            sw.h as f32,
+                            s(7) as f32,
+                            t.surface,
+                        );
+                    }
+                    gp.draw_swap_icon(
+                        (sw.x + sw.w / 2) as f32,
+                        (sw.y + slide_y + sw.h / 2) as f32,
+                        s(5) as f32,
+                        if swap_hov { t.text } else { t.text_muted.with_alpha(a) },
+                        1.4,
+                    );
+                }
+
+                let del_r = r.delete_rect;
                 if del_hov {
                     gp.fill_rounded_rect(
-                        r.delete_rect.x as f32,
-                        r.delete_rect.y as f32,
-                        r.delete_rect.w as f32,
-                        r.delete_rect.h as f32,
-                        s(6) as f32,
+                        del_r.x as f32,
+                        (del_r.y + slide_y) as f32,
+                        del_r.w as f32,
+                        del_r.h as f32,
+                        s(7) as f32,
                         t.surface,
                     );
                 }
-
-                gp.draw_swap_icon(
-                    (r.swap_rect.x + r.swap_rect.w / 2) as f32,
-                    (r.swap_rect.y + r.swap_rect.h / 2) as f32,
-                    s(5) as f32,
-                    swap_col,
-                    1.4,
-                );
-                gp.draw_edit_icon(
-                    (r.edit_rect.x + r.edit_rect.w / 2) as f32,
-                    (r.edit_rect.y + r.edit_rect.h / 2) as f32,
-                    s(5) as f32,
-                    edit_col,
-                    1.4,
-                );
                 gp.draw_close_icon(
-                    (r.delete_rect.x + r.delete_rect.w / 2) as f32,
-                    (r.delete_rect.y + r.delete_rect.h / 2) as f32,
+                    (del_r.x + del_r.w / 2) as f32,
+                    (del_r.y + slide_y + del_r.h / 2) as f32,
                     s(4) as f32,
-                    del_col,
+                    if del_hov { t.danger } else { t.text_muted.with_alpha(a) },
                     1.5,
                 );
             }
         }
 
-        // Drag insertion indicator + floating ghost
+        // Drag insertion line + ghost
         if let Some(drag) = &self.drag {
             if drag.active {
-                if let Some((target_h, _, line_y, col_bounds)) =
+                if let Some((target_status, target_h, _, line_y)) =
                     self.compute_drop_slot(drag.cur_x, drag.cur_y)
                 {
-                    let line_col = match target_h {
-                        Horizon::Short => t.short_accent,
-                        Horizon::Medium => t.medium_accent,
+                    let line_col = match target_status {
+                        TaskStatus::Doing => t.doing_accent,
+                        _ => match target_h {
+                            Horizon::Short => t.short_accent,
+                            Horizon::Medium => t.medium_accent,
+                        },
                     };
                     gp.fill_rounded_rect(
-                        col_bounds.x as f32,
+                        self.layout.body_rect.x as f32,
                         line_y as f32,
-                        col_bounds.w as f32,
+                        self.layout.body_rect.w as f32,
                         2.5,
                         1.0,
                         line_col,
                     );
                 }
                 if let Some(task) = self.store.find_task(drag.task_id) {
-                    let gw = s(220);
+                    let gw = s(230);
                     let gh = s(36);
                     let gx = drag.cur_x - gw / 2;
                     let gy = drag.cur_y - gh / 2;
@@ -1178,8 +1217,8 @@ impl AppController {
                         gy as f32,
                         gw as f32,
                         gh as f32,
-                        s(8) as f32,
-                        Color::rgba(t.surface_hover.r, t.surface_hover.g, t.surface_hover.b, 235),
+                        s(10) as f32,
+                        t.surface_hover.with_alpha(235),
                         t.border_focus,
                         1.2,
                     );
@@ -1202,9 +1241,9 @@ impl AppController {
             RestoreDC(mem.hdc, saved_dc);
         }
 
-        // Footer
+        // Quiet footer
         let footer_text = self.store.status_toast.as_deref().unwrap_or(
-            "Enter: agregar  ·  Doble clic: editar  ·  Arrastrar: mover/reordenar  ·  Ctrl+1/2: plazo  ·  Ctrl+Z: deshacer  ·  Esc: cerrar",
+            "Enter: agregar  ·  Shift+Enter: En curso  ·  Tab: plazo  ·  Clic der.: Haciendo  ·  Esc: cerrar",
         );
         draw_text(
             mem.hdc,
@@ -1229,7 +1268,7 @@ fn apply_dwm_dark_mode(hwnd: HWND, dark: bool) {
     unsafe {
         let r = DwmSetWindowAttribute(
             hwnd,
-            20, // DWMWA_USE_IMMERSIVE_DARK_MODE
+            20,
             (&val as *const i32).cast(),
             std::mem::size_of::<i32>() as u32,
         );
@@ -1253,21 +1292,53 @@ unsafe fn get_ctrl<'a>(hwnd: HWND) -> Option<&'a mut AppController> {
     }
 }
 
+fn draw_placeholder_if_empty(hwnd: HWND, ctrl: &AppController) {
+    unsafe {
+        if GetWindowTextLengthW(hwnd) != 0 {
+            return;
+        }
+        let hdc = GetDC(hwnd);
+        if hdc.is_null() {
+            return;
+        }
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
+        let focused = GetFocus() == hwnd;
+        let col = if focused {
+            ctrl.theme.text_muted.with_alpha(180)
+        } else {
+            ctrl.theme.text_muted
+        };
+        HideCaret(hwnd);
+        draw_text(
+            hdc,
+            ctrl.fonts.body.0,
+            "Escribí una tarea... (ej: Sacar a Mora hoy, Leer en enero)",
+            rc.left + 1,
+            rc.top,
+            rc.right,
+            rc.bottom,
+            col,
+            DT_LEFT,
+        );
+        ShowCaret(hwnd);
+        ReleaseDC(hwnd, hdc);
+    }
+}
+
 unsafe extern "system" fn edit_subclass_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let parent = windows_sys::Win32::UI::WindowsAndMessaging::GetParent(hwnd);
+    let parent = GetParent(hwnd);
     let Some(ctrl) = get_ctrl(parent) else {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     };
 
     let orig = if hwnd == ctrl.edit_title {
         ctrl.orig_proc_title
-    } else if hwnd == ctrl.edit_when {
-        ctrl.orig_proc_when
     } else {
         ctrl.orig_proc_inline
     };
@@ -1279,37 +1350,75 @@ unsafe extern "system" fn edit_subclass_proc(
                 if hwnd == ctrl.edit_inline {
                     ctrl.commit_inline_edit();
                 } else {
-                    ctrl.submit_composer();
+                    ctrl.submit_composer(is_shift_down());
                 }
                 return 0;
             }
-            if vk == VK_TAB as u32 && hwnd != ctrl.edit_inline {
-                if hwnd == ctrl.edit_title {
-                    SetFocus(ctrl.edit_when);
-                } else {
-                    SetFocus(ctrl.edit_title);
-                }
+            if vk == VK_TAB as u32 && hwnd == ctrl.edit_title {
+                ctrl.cycle_manual_horizon();
                 return 0;
             }
             if vk == VK_ESCAPE as u32 {
                 if hwnd == ctrl.edit_inline {
                     ctrl.cancel_inline_edit();
+                } else if !get_edit_text(hwnd).is_empty() {
+                    ctrl.input_text.clear();
+                    set_edit_text(hwnd, "");
+                    InvalidateRect(hwnd, std::ptr::null(), 1);
+                    ctrl.recompute_layout();
+                    ctrl.ensure_anim_timer();
+                    ctrl.invalidate();
+                } else if ctrl.selected_task_id.is_some() {
+                    ctrl.selected_task_id = None;
+                    ctrl.invalidate();
                 } else {
-                    let cur = get_edit_text(hwnd);
-                    if !cur.is_empty() {
-                        set_edit_text(hwnd, "");
-                        InvalidateRect(hwnd, std::ptr::null(), 1);
-                    } else {
-                        PostMessageW(parent, WM_CLOSE, 0, 0);
-                    }
+                    PostMessageW(parent, WM_CLOSE, 0, 0);
                 }
                 return 0;
+            }
+            if hwnd == ctrl.edit_title && get_edit_text(hwnd).is_empty() {
+                if vk == VK_UP as u32 {
+                    ctrl.move_selection(-1);
+                    return 0;
+                }
+                if vk == VK_DOWN as u32 {
+                    ctrl.move_selection(1);
+                    return 0;
+                }
+                if let Some(sel_id) = ctrl.selected_task_id {
+                    if vk == VK_SPACE as u32 {
+                        if ctrl.store.toggle_done(sel_id) {
+                            let is_done = ctrl
+                                .store
+                                .find_task(sel_id)
+                                .map(|t| t.is_done())
+                                .unwrap_or(false);
+                            ctrl.anim.on_task_status_changed(sel_id, is_done);
+                            ctrl.save();
+                            ctrl.recompute_layout();
+                            ctrl.ensure_anim_timer();
+                            ctrl.invalidate();
+                        }
+                        return 0;
+                    }
+                    if vk == VK_DELETE as u32 {
+                        if ctrl.store.delete_task(sel_id) {
+                            ctrl.selected_task_id = None;
+                            ctrl.save();
+                            ctrl.recompute_layout();
+                            ctrl.ensure_anim_timer();
+                            ctrl.invalidate();
+                        }
+                        return 0;
+                    }
+                }
             }
             if vk == b'Z' as u32 && is_ctrl_down() && !is_alt_down() {
                 if hwnd != ctrl.edit_inline && get_edit_text(hwnd).is_empty() {
                     if ctrl.store.undo() {
                         ctrl.save();
                         ctrl.recompute_layout();
+                        ctrl.ensure_anim_timer();
                         ctrl.invalidate();
                     }
                     return 0;
@@ -1320,46 +1429,49 @@ unsafe extern "system" fn edit_subclass_proc(
         }
         WM_CHAR => {
             let ch = wparam as u32;
-            // Suppress beep on Enter, Tab, Esc
             if ch == b'\r' as u32 || ch == b'\n' as u32 || ch == b'\t' as u32 || ch == 27 {
                 return 0;
             }
+            if hwnd == ctrl.edit_title && ch == b' ' as u32 && ctrl.selected_task_id.is_some() && get_edit_text(hwnd).is_empty() {
+                return 0;
+            }
+            if hwnd == ctrl.edit_title && ctrl.selected_task_id.is_some() {
+                ctrl.selected_task_id = None;
+            }
+        }
+        WM_KEYUP | WM_LBUTTONUP | WM_CUT | WM_PASTE | WM_CLEAR | WM_SETTEXT => {
+            let res = CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+            if hwnd == ctrl.edit_title && GetWindowTextLengthW(hwnd) == 0 {
+                InvalidateRect(hwnd, std::ptr::null(), 1);
+            }
+            return res;
         }
         WM_SETFOCUS => {
-            ctrl.invalidate();
+            let res = CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+            if hwnd == ctrl.edit_title {
+                InvalidateRect(hwnd, std::ptr::null(), 1);
+                ctrl.ensure_anim_timer();
+                ctrl.invalidate();
+            }
+            return res;
         }
         WM_KILLFOCUS => {
             if hwnd == ctrl.edit_inline && !ctrl.inline_cancelling {
                 ctrl.commit_inline_edit();
-            } else {
+                return 0;
+            }
+            let res = CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+            if hwnd == ctrl.edit_title {
+                InvalidateRect(hwnd, std::ptr::null(), 1);
+                ctrl.ensure_anim_timer();
                 ctrl.invalidate();
             }
+            return res;
         }
         WM_PAINT => {
             let res = CallWindowProcW(orig, hwnd, msg, wparam, lparam);
-            if hwnd != ctrl.edit_inline && GetWindowTextLengthW(hwnd) == 0 {
-                let hdc = GetDC(hwnd);
-                if !hdc.is_null() {
-                    let mut rc: RECT = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut rc);
-                    let (font, placeholder) = if hwnd == ctrl.edit_title {
-                        (ctrl.fonts.body.0, "Agregar tarea... (ej: Sacar a Mora)")
-                    } else {
-                        (ctrl.fonts.small.0, "Cuándo (Hoy, Enero)")
-                    };
-                    draw_text(
-                        hdc,
-                        font,
-                        placeholder,
-                        rc.left + 1,
-                        rc.top,
-                        rc.right,
-                        rc.bottom,
-                        ctrl.theme.text_muted,
-                        DT_LEFT,
-                    );
-                    ReleaseDC(hwnd, hdc);
-                }
+            if hwnd == ctrl.edit_title {
+                draw_placeholder_if_empty(hwnd, ctrl);
             }
             return res;
         }
@@ -1377,7 +1489,7 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => {
-            let cs = &*(lparam as *const windows_sys::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            let cs = &*(lparam as *const CREATESTRUCTW);
             let ctrl_ptr = cs.lpCreateParams as *mut AppController;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctrl_ptr as isize);
             let ctrl = &mut *ctrl_ptr;
@@ -1401,20 +1513,6 @@ unsafe extern "system" fn wnd_proc(
                 hinst,
                 std::ptr::null(),
             );
-            ctrl.edit_when = CreateWindowExW(
-                0,
-                edit_cls.as_ptr(),
-                empty.as_ptr(),
-                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
-                0,
-                0,
-                100,
-                22,
-                hwnd,
-                ID_EDIT_WHEN as _,
-                hinst,
-                std::ptr::null(),
-            );
             ctrl.edit_inline = CreateWindowExW(
                 0,
                 edit_cls.as_ptr(),
@@ -1431,16 +1529,10 @@ unsafe extern "system" fn wnd_proc(
             );
 
             SendMessageW(ctrl.edit_title, WM_SETFONT, ctrl.fonts.body.0 as usize, 1);
-            SendMessageW(ctrl.edit_when, WM_SETFONT, ctrl.fonts.small.0 as usize, 1);
             SendMessageW(ctrl.edit_inline, WM_SETFONT, ctrl.fonts.body.0 as usize, 1);
 
             let orig_t = SetWindowLongPtrW(
                 ctrl.edit_title,
-                GWLP_WNDPROC,
-                edit_subclass_proc as *const () as isize,
-            );
-            let orig_w = SetWindowLongPtrW(
-                ctrl.edit_when,
                 GWLP_WNDPROC,
                 edit_subclass_proc as *const () as isize,
             );
@@ -1450,17 +1542,70 @@ unsafe extern "system" fn wnd_proc(
                 edit_subclass_proc as *const () as isize,
             );
             ctrl.orig_proc_title = std::mem::transmute::<isize, WNDPROC>(orig_t);
-            ctrl.orig_proc_when = std::mem::transmute::<isize, WNDPROC>(orig_w);
             ctrl.orig_proc_inline = std::mem::transmute::<isize, WNDPROC>(orig_i);
 
             apply_dwm_dark_mode(hwnd, ctrl.theme.mode == ThemeMode::Dark);
             ctrl.recompute_layout();
+            if !ctrl.store.doing_tasks().is_empty() {
+                ctrl.ensure_anim_timer();
+            }
             0
+        }
+        WM_COMMAND => {
+            if let Some(ctrl) = get_ctrl(hwnd) {
+                let code = ((wparam >> 16) & 0xFFFF) as u16;
+                let child = lparam as HWND;
+                if child == ctrl.edit_title && code == EN_CHANGE {
+                    ctrl.input_text = get_edit_text(ctrl.edit_title);
+                    if ctrl.input_text.is_empty() {
+                        InvalidateRect(ctrl.edit_title, std::ptr::null(), 1);
+                    }
+                    ctrl.recompute_layout();
+                    ctrl.ensure_anim_timer();
+                    ctrl.invalidate();
+                    return 0;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_TIMER => {
+            if wparam == TIMER_ANIM {
+                if let Some(ctrl) = get_ctrl(hwnd) {
+                    let hovered_id = ctrl.hovered_task_id();
+                    let comp_focused = GetFocus() == ctrl.edit_title;
+                    let has_text = !ctrl.input_text.trim().is_empty();
+                    let target_tab = ctrl.layout.tab_rect_for(ctrl.store.state.active_view);
+                    let unminimized = IsIconic(hwnd) == 0;
+
+                    let prev_scroll = ctrl.anim.scroll_current.round() as i32;
+                    let needs_more = ctrl.anim.tick(
+                        &ctrl.store,
+                        hovered_id,
+                        comp_focused,
+                        has_text,
+                        target_tab,
+                        unminimized,
+                    );
+                    let new_scroll = ctrl.anim.scroll_current.round() as i32;
+                    if new_scroll != prev_scroll {
+                        ctrl.recompute_layout();
+                    }
+                    ctrl.invalidate();
+                    if !needs_more {
+                        KillTimer(hwnd, TIMER_ANIM);
+                        ctrl.timer_active = false;
+                    }
+                }
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_ERASEBKGND => 1,
         WM_SIZE => {
             if let Some(ctrl) = get_ctrl(hwnd) {
                 ctrl.recompute_layout();
+                ctrl.anim.tab_initialized = false;
+                ctrl.ensure_anim_timer();
                 ctrl.invalidate();
             }
             0
@@ -1472,16 +1617,16 @@ unsafe extern "system" fn wnd_proc(
                     ctrl.dpi = new_dpi;
                 }
                 let suggested = &*(lparam as *const RECT);
-                windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                SetWindowPos(
                     hwnd,
                     std::ptr::null_mut(),
                     suggested.left,
                     suggested.top,
                     suggested.right - suggested.left,
                     suggested.bottom - suggested.top,
-                    windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
-                        | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                ctrl.anim.tab_initialized = false;
                 ctrl.recompute_layout();
                 ctrl.invalidate();
             }
@@ -1543,20 +1688,21 @@ unsafe extern "system" fn wnd_proc(
                 let new_hover = ctrl.layout.hit_test(px, py);
                 if new_hover != ctrl.hover_target {
                     ctrl.hover_target = new_hover;
+                    ctrl.ensure_anim_timer();
                     ctrl.invalidate();
                 }
 
                 let use_hand = matches!(
                     new_hover,
                     Some(HitTarget::ViewTab(_))
-                        | Some(HitTarget::ToggleCompleted)
                         | Some(HitTarget::ToggleTheme)
-                        | Some(HitTarget::ComposerHorizon(_))
+                        | Some(HitTarget::ComposerChip)
                         | Some(HitTarget::AddButton)
-                        | Some(HitTarget::ClearCompleted(_))
+                        | Some(HitTarget::ToggleCompletedSection)
+                        | Some(HitTarget::ClearCompleted)
                         | Some(HitTarget::TaskCheckbox(_))
-                        | Some(HitTarget::TaskSwap(_))
-                        | Some(HitTarget::TaskEdit(_))
+                        | Some(HitTarget::TaskToggleDoing(_))
+                        | Some(HitTarget::TaskSwapHorizon(_))
                         | Some(HitTarget::TaskDelete(_))
                 );
                 let cur = LoadCursorW(
@@ -1572,7 +1718,30 @@ unsafe extern "system" fn wnd_proc(
                 ctrl.tracking_mouse = false;
                 if ctrl.hover_target.is_some() {
                     ctrl.hover_target = None;
+                    ctrl.ensure_anim_timer();
                     ctrl.invalidate();
+                }
+            }
+            0
+        }
+        WM_RBUTTONDOWN => {
+            if let Some(ctrl) = get_ctrl(hwnd) {
+                let px = (lparam & 0xFFFF) as i16 as i32;
+                let py = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let target_id = match ctrl.layout.hit_test(px, py) {
+                    Some(HitTarget::TaskCheckbox(id))
+                    | Some(HitTarget::TaskBody(id))
+                    | Some(HitTarget::TaskToggleDoing(id)) => Some(id),
+                    _ => None,
+                };
+                if let Some(id) = target_id {
+                    if ctrl.store.toggle_doing(id) {
+                        ctrl.anim.on_task_status_changed(id, false);
+                        ctrl.save();
+                        ctrl.recompute_layout();
+                        ctrl.ensure_anim_timer();
+                        ctrl.invalidate();
+                    }
                 }
             }
             0
@@ -1587,19 +1756,9 @@ unsafe extern "system" fn wnd_proc(
                 match ctrl.layout.hit_test(px, py) {
                     Some(HitTarget::ViewTab(v)) => {
                         ctrl.store.state.active_view = v;
-                        if v == FilterView::Short {
-                            ctrl.store.state.add_horizon = Horizon::Short;
-                        } else if v == FilterView::Medium {
-                            ctrl.store.state.add_horizon = Horizon::Medium;
-                        }
                         ctrl.save();
                         ctrl.recompute_layout();
-                        ctrl.invalidate();
-                    }
-                    Some(HitTarget::ToggleCompleted) => {
-                        ctrl.store.state.show_completed = !ctrl.store.state.show_completed;
-                        ctrl.save();
-                        ctrl.recompute_layout();
+                        ctrl.ensure_anim_timer();
                         ctrl.invalidate();
                     }
                     Some(HitTarget::ToggleTheme) => {
@@ -1608,47 +1767,74 @@ unsafe extern "system" fn wnd_proc(
                         ctrl.save();
                         ctrl.invalidate();
                     }
-                    Some(HitTarget::ComposerHorizon(h)) => {
-                        ctrl.store.state.add_horizon = h;
-                        ctrl.save();
-                        ctrl.invalidate();
+                    Some(HitTarget::ComposerChip) => {
+                        ctrl.cycle_manual_horizon();
+                        SetFocus(ctrl.edit_title);
                     }
                     Some(HitTarget::AddButton) => {
-                        ctrl.submit_composer();
+                        ctrl.submit_composer(is_shift_down());
                     }
-                    Some(HitTarget::ClearCompleted(h)) => {
-                        if ctrl.store.clear_completed(h) > 0 {
+                    Some(HitTarget::ToggleCompletedSection) => {
+                        ctrl.store.state.show_completed = !ctrl.store.state.show_completed;
+                        ctrl.save();
+                        ctrl.recompute_layout();
+                        ctrl.ensure_anim_timer();
+                        ctrl.invalidate();
+                    }
+                    Some(HitTarget::ClearCompleted) => {
+                        if ctrl.store.clear_completed() > 0 {
                             ctrl.save();
                             ctrl.recompute_layout();
+                            ctrl.ensure_anim_timer();
                             ctrl.invalidate();
                         }
                     }
                     Some(HitTarget::TaskCheckbox(id)) => {
                         if ctrl.store.toggle_done(id) {
+                            let is_done = ctrl
+                                .store
+                                .find_task(id)
+                                .map(|t| t.is_done())
+                                .unwrap_or(false);
+                            ctrl.anim.on_task_status_changed(id, is_done);
                             ctrl.save();
                             ctrl.recompute_layout();
+                            ctrl.ensure_anim_timer();
                             ctrl.invalidate();
                         }
                     }
-                    Some(HitTarget::TaskSwap(id)) => {
+                    Some(HitTarget::TaskToggleDoing(id)) => {
+                        if ctrl.store.toggle_doing(id) {
+                            ctrl.anim.on_task_status_changed(id, false);
+                            ctrl.save();
+                            ctrl.recompute_layout();
+                            ctrl.ensure_anim_timer();
+                            ctrl.invalidate();
+                        }
+                    }
+                    Some(HitTarget::TaskSwapHorizon(id)) => {
                         if ctrl.store.toggle_horizon(id) {
                             ctrl.save();
                             ctrl.recompute_layout();
+                            ctrl.ensure_anim_timer();
                             ctrl.invalidate();
                         }
-                    }
-                    Some(HitTarget::TaskEdit(id)) => {
-                        ctrl.begin_inline_edit(id);
                     }
                     Some(HitTarget::TaskDelete(id)) => {
                         if ctrl.store.delete_task(id) {
                             ctrl.save();
                             ctrl.recompute_layout();
+                            ctrl.ensure_anim_timer();
                             ctrl.invalidate();
                         }
                     }
                     Some(HitTarget::TaskBody(id)) => {
-                        if ctrl.store.find_task(id).map(|t| !t.done).unwrap_or(false) {
+                        if ctrl
+                            .store
+                            .find_task(id)
+                            .map(|t| !t.is_done())
+                            .unwrap_or(false)
+                        {
                             ctrl.drag = Some(DragState {
                                 task_id: id,
                                 start_x: px,
@@ -1657,7 +1843,7 @@ unsafe extern "system" fn wnd_proc(
                                 cur_y: py,
                                 active: false,
                             });
-                            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+                            SetCapture(hwnd);
                         }
                     }
                     _ => {}
@@ -1668,14 +1854,18 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONUP => {
             if let Some(ctrl) = get_ctrl(hwnd) {
                 if let Some(drag) = ctrl.drag.take() {
-                    windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                    ReleaseCapture();
                     if drag.active {
-                        if let Some((target_h, target_idx, _, _)) =
+                        if let Some((target_status, target_h, target_idx, _)) =
                             ctrl.compute_drop_slot(drag.cur_x, drag.cur_y)
                         {
-                            if ctrl.store.reorder_task(drag.task_id, target_h, target_idx) {
+                            if ctrl
+                                .store
+                                .reorder_task(drag.task_id, target_status, target_h, target_idx)
+                            {
                                 ctrl.save();
                                 ctrl.recompute_layout();
+                                ctrl.ensure_anim_timer();
                             }
                         }
                         ctrl.invalidate();
@@ -1697,40 +1887,10 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEWHEEL => {
             if let Some(ctrl) = get_ctrl(hwnd) {
                 let delta = ((wparam >> 16) as i16) as i32;
-                let step = -delta * scale(40, ctrl.dpi) / 120;
-
-                let screen_x = (lparam & 0xFFFF) as i16 as i32;
-                let screen_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-                let mut pt = POINT {
-                    x: screen_x,
-                    y: screen_y,
-                };
-                ScreenToClient(hwnd, &mut pt);
-
-                if ctrl.layout.two_columns {
-                    for col in &ctrl.layout.columns {
-                        if col.bounds.contains(pt.x, pt.y) {
-                            match col.horizon {
-                                Horizon::Short => {
-                                    ctrl.scroll_short =
-                                        (ctrl.scroll_short + step).clamp(0, col.max_scroll);
-                                }
-                                Horizon::Medium => {
-                                    ctrl.scroll_medium =
-                                        (ctrl.scroll_medium + step).clamp(0, col.max_scroll);
-                                }
-                            }
-                        }
-                    }
-                } else if let Some(col) = ctrl.layout.columns.first() {
-                    let s_ref = match ctrl.store.state.active_view {
-                        FilterView::Medium => &mut ctrl.scroll_medium,
-                        _ => &mut ctrl.scroll_short,
-                    };
-                    *s_ref = (*s_ref + step).clamp(0, col.max_scroll);
-                }
-                ctrl.recompute_layout();
-                ctrl.invalidate();
+                let step = -(delta as f32) * scale(48, ctrl.dpi) as f32 / 120.0;
+                ctrl.anim.scroll_target =
+                    (ctrl.anim.scroll_target + step).clamp(0.0, ctrl.layout.max_scroll as f32);
+                ctrl.ensure_anim_timer();
             }
             0
         }
@@ -1753,6 +1913,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CLOSE => {
             if let Some(ctrl) = get_ctrl(hwnd) {
+                if ctrl.timer_active {
+                    KillTimer(hwnd, TIMER_ANIM);
+                    ctrl.timer_active = false;
+                }
                 let mut wr: RECT = std::mem::zeroed();
                 if GetWindowRect(hwnd, &mut wr) != 0 {
                     let w = wr.right - wr.left;
@@ -1836,8 +2000,8 @@ pub fn run() {
         return;
     }
 
-    let default_w = 880;
-    let default_h = 620;
+    let default_w = 560;
+    let default_h = 680;
     let (mut win_x, mut win_y, mut win_w, mut win_h) = unsafe {
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let sh = GetSystemMetrics(SM_CYSCREEN);
@@ -1845,7 +2009,7 @@ pub fn run() {
     };
 
     if let Some([rx, ry, rw, rh]) = store.state.window_rect {
-        if rw >= 400 && rh >= 320 {
+        if rw >= 360 && rh >= 320 {
             let r = RECT {
                 left: rx,
                 top: ry,
@@ -1869,7 +2033,7 @@ pub fn run() {
     ));
     let ctrl_ptr = Box::into_raw(ctrl_box);
 
-    let title = to_wide("Plazo — Corto y mediano plazo");
+    let title = to_wide("Plazo");
     let hwnd = unsafe {
         CreateWindowExW(
             0,

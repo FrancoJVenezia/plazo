@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_UNDO: usize = 50;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum Horizon {
     #[default]
     Short,
@@ -13,15 +13,8 @@ pub enum Horizon {
 impl Horizon {
     pub fn label(self) -> &'static str {
         match self {
-            Horizon::Short => "Corto plazo",
-            Horizon::Medium => "Mediano plazo",
-        }
-    }
-
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Horizon::Short => "Corto",
-            Horizon::Medium => "Mediano",
+            Horizon::Short => "Pronto",
+            Horizon::Medium => "Más adelante",
         }
     }
 
@@ -33,12 +26,23 @@ impl Horizon {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum TaskStatus {
+    #[default]
+    Todo,
+    Doing,
+    Done,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum FilterView {
     #[default]
-    Both,
-    Short,
-    Medium,
+    #[serde(alias = "Both")]
+    All,
+    #[serde(alias = "Short")]
+    Soon,
+    #[serde(alias = "Medium")]
+    Later,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -64,10 +68,24 @@ pub struct Task {
     pub horizon: Horizon,
     #[serde(default)]
     pub when_label: String,
+    #[serde(default)]
+    pub status: TaskStatus,
+    #[serde(default)]
     pub done: bool,
     pub created_at: u64,
     #[serde(default)]
     pub completed_at: Option<u64>,
+}
+
+impl Task {
+    pub fn is_done(&self) -> bool {
+        self.status == TaskStatus::Done
+    }
+
+    #[allow(dead_code)]
+    pub fn is_doing(&self) -> bool {
+        self.status == TaskStatus::Doing
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,12 +105,294 @@ impl Default for AppState {
         Self {
             next_id: 1,
             tasks: Vec::new(),
-            active_view: FilterView::Both,
+            active_view: FilterView::All,
             add_horizon: Horizon::Short,
             show_completed: true,
             theme: ThemeMode::Dark,
             window_rect: None,
         }
+    }
+}
+
+impl AppState {
+    pub fn migrate_legacy(&mut self) {
+        for t in &mut self.tasks {
+            if t.done && t.status == TaskStatus::Todo {
+                t.status = TaskStatus::Done;
+            }
+            t.done = t.status == TaskStatus::Done;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedInput {
+    pub title: String,
+    pub when_label: String,
+    pub horizon: Horizon,
+}
+
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = first.to_uppercase().to_string();
+            out.push_str(chars.as_str());
+            out
+        }
+        None => String::new(),
+    }
+}
+
+fn infer_horizon_from_phrase(lower: &str) -> Option<Horizon> {
+    const MEDIUM_KWS: &[&str] = &[
+        "mes que viene",
+        "próximo mes",
+        "proximo mes",
+        "próximo año",
+        "proximo año",
+        "proximo ano",
+        "próximo ano",
+        "más adelante",
+        "mas adelante",
+        "largo plazo",
+        "mediano plazo",
+        "algún día",
+        "algun dia",
+        "este mes",
+        "enero",
+        "febrero",
+        "marzo",
+        "abril",
+        "mayo",
+        "junio",
+        "julio",
+        "agosto",
+        "septiembre",
+        "octubre",
+        "noviembre",
+        "diciembre",
+        "verano",
+        "invierno",
+        "otoño",
+        "otono",
+        "primavera",
+    ];
+    for kw in MEDIUM_KWS {
+        if contains_word_phrase(lower, kw) {
+            return Some(Horizon::Medium);
+        }
+    }
+
+    const SHORT_KWS: &[&str] = &[
+        "pasado mañana",
+        "pasado manana",
+        "esta tarde",
+        "esta noche",
+        "esta semana",
+        "fin de semana",
+        "hoy",
+        "ahora",
+        "mañana",
+        "manana",
+        "finde",
+        "tarde",
+        "noche",
+        "lunes",
+        "martes",
+        "miércoles",
+        "miercoles",
+        "jueves",
+        "viernes",
+        "sábado",
+        "sabado",
+        "domingo",
+    ];
+    for kw in SHORT_KWS {
+        if contains_word_phrase(lower, kw) {
+            return Some(Horizon::Short);
+        }
+    }
+
+    None
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let left_ok = abs == 0
+            || !haystack[..abs]
+                .chars()
+                .last()
+                .map(is_word_char)
+                .unwrap_or(false);
+        let right_idx = abs + needle.len();
+        let right_ok = right_idx == haystack.len()
+            || !haystack[right_idx..]
+                .chars()
+                .next()
+                .map(is_word_char)
+                .unwrap_or(false);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + needle.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    false
+}
+
+pub fn parse_smart_input(raw: &str, manual_override: Option<Horizon>) -> ParsedInput {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ParsedInput {
+            title: String::new(),
+            when_label: String::new(),
+            horizon: manual_override.unwrap_or(Horizon::Short),
+        };
+    }
+
+    // 1. Check trailing @"quoted tag"
+    if let Some(rest) = trimmed.strip_suffix('"') {
+        if let Some(idx) = rest.rfind("@\"") {
+            let before = rest[..idx].trim_end();
+            let tag = rest[idx + 2..].trim();
+            let is_boundary = idx == 0
+                || rest[..idx]
+                    .chars()
+                    .last()
+                    .map(|c| c.is_whitespace())
+                    .unwrap_or(true);
+            if is_boundary && !before.is_empty() && !tag.is_empty() {
+                let inferred = infer_horizon_from_phrase(&tag.to_lowercase());
+                return ParsedInput {
+                    title: before.to_string(),
+                    when_label: tag.to_string(),
+                    horizon: manual_override.or(inferred).unwrap_or(Horizon::Short),
+                };
+            }
+        }
+    }
+
+    // 2. Check trailing @Token
+    if let Some(last_ws) = trimmed.rfind(char::is_whitespace) {
+        let candidate = &trimmed[last_ws + 1..];
+        if let Some(tag) = candidate.strip_prefix('@') {
+            if !tag.is_empty() && !tag.contains('@') {
+                let before = trimmed[..last_ws].trim_end();
+                if !before.is_empty() {
+                    let inferred = infer_horizon_from_phrase(&tag.to_lowercase());
+                    return ParsedInput {
+                        title: before.to_string(),
+                        when_label: tag.to_string(),
+                        horizon: manual_override.or(inferred).unwrap_or(Horizon::Short),
+                    };
+                }
+            }
+        }
+    }
+
+    // 3. Natural Spanish trailing time phrase extraction (ordered longest-first)
+    const TRAILING_CUES: &[(&str, &str, Horizon)] = &[
+        ("fin de semana", "Finde", Horizon::Short),
+        ("pasado mañana", "Pasado mañana", Horizon::Short),
+        ("pasado manana", "Pasado mañana", Horizon::Short),
+        ("mes que viene", "Mes que viene", Horizon::Medium),
+        ("próximo mes", "Próximo mes", Horizon::Medium),
+        ("proximo mes", "Próximo mes", Horizon::Medium),
+        ("próximo año", "Próximo año", Horizon::Medium),
+        ("proximo año", "Próximo año", Horizon::Medium),
+        ("proximo ano", "Próximo año", Horizon::Medium),
+        ("más adelante", "Más adelante", Horizon::Medium),
+        ("mas adelante", "Más adelante", Horizon::Medium),
+        ("largo plazo", "Largo plazo", Horizon::Medium),
+        ("mediano plazo", "Mediano plazo", Horizon::Medium),
+        ("esta semana", "Esta semana", Horizon::Short),
+        ("esta tarde", "Esta tarde", Horizon::Short),
+        ("esta noche", "Esta noche", Horizon::Short),
+        ("algún día", "Algún día", Horizon::Medium),
+        ("algun dia", "Algún día", Horizon::Medium),
+        ("este mes", "Este mes", Horizon::Medium),
+        ("septiembre", "Septiembre", Horizon::Medium),
+        ("noviembre", "Noviembre", Horizon::Medium),
+        ("diciembre", "Diciembre", Horizon::Medium),
+        ("primavera", "Primavera", Horizon::Medium),
+        ("miércoles", "Miércoles", Horizon::Short),
+        ("miercoles", "Miércoles", Horizon::Short),
+        ("febrero", "Febrero", Horizon::Medium),
+        ("octubre", "Octubre", Horizon::Medium),
+        ("invierno", "Invierno", Horizon::Medium),
+        ("viernes", "Viernes", Horizon::Short),
+        ("sábado", "Sábado", Horizon::Short),
+        ("sabado", "Sábado", Horizon::Short),
+        ("domingo", "Domingo", Horizon::Short),
+        ("mañana", "Mañana", Horizon::Short),
+        ("manana", "Mañana", Horizon::Short),
+        ("verano", "Verano", Horizon::Medium),
+        ("martes", "Martes", Horizon::Short),
+        ("jueves", "Jueves", Horizon::Short),
+        ("agosto", "Agosto", Horizon::Medium),
+        ("enero", "Enero", Horizon::Medium),
+        ("marzo", "Marzo", Horizon::Medium),
+        ("abril", "Abril", Horizon::Medium),
+        ("junio", "Junio", Horizon::Medium),
+        ("julio", "Julio", Horizon::Medium),
+        ("otoño", "Otoño", Horizon::Medium),
+        ("otono", "Otoño", Horizon::Medium),
+        ("lunes", "Lunes", Horizon::Short),
+        ("finde", "Finde", Horizon::Short),
+        ("ahora", "Ahora", Horizon::Short),
+        ("noche", "Noche", Horizon::Short),
+        ("tarde", "Tarde", Horizon::Short),
+        ("mayo", "Mayo", Horizon::Medium),
+        ("hoy", "Hoy", Horizon::Short),
+    ];
+
+    let lower = trimmed.to_lowercase();
+    for &(cue, nice_label, cue_horizon) in TRAILING_CUES {
+        if lower.ends_with(cue) {
+            let prefix_len = lower.len() - cue.len();
+            if prefix_len > 0 && trimmed.is_char_boundary(prefix_len) {
+                let before_raw = &trimmed[..prefix_len];
+                let boundary_ok = before_raw
+                    .chars()
+                    .last()
+                    .map(|c| c.is_whitespace() || c == ',')
+                    .unwrap_or(false);
+                if boundary_ok {
+                    let mut clean_before = before_raw.trim_end_matches(|c: char| c.is_whitespace() || c == ',');
+                    // Strip trailing connector ("en", "para", "el") if followed by enough title
+                    for conn in [" para", " en", " el"] {
+                        if clean_before.to_lowercase().ends_with(conn) {
+                            let cut = clean_before.len() - conn.len();
+                            if clean_before.is_char_boundary(cut) && clean_before[..cut].trim().chars().count() >= 2 {
+                                clean_before = clean_before[..cut].trim_end();
+                                break;
+                            }
+                        }
+                    }
+                    if clean_before.chars().count() >= 2 {
+                        return ParsedInput {
+                            title: clean_before.to_string(),
+                            when_label: nice_label.to_string(),
+                            horizon: manual_override.unwrap_or(cue_horizon),
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Non-trailing keyword inference (keeps full title intact)
+    let inferred = infer_horizon_from_phrase(&lower);
+    ParsedInput {
+        title: capitalize_first(trimmed),
+        when_label: String::new(),
+        horizon: manual_override.or(inferred).unwrap_or(Horizon::Short),
     }
 }
 
@@ -103,7 +403,8 @@ pub struct TodoStore {
 }
 
 impl TodoStore {
-    pub fn new(state: AppState) -> Self {
+    pub fn new(mut state: AppState) -> Self {
+        state.migrate_legacy();
         Self {
             state,
             undo_stack: Vec::new(),
@@ -125,66 +426,40 @@ impl TodoStore {
         self.undo_stack.push(self.state.tasks.clone());
     }
 
-    pub fn parse_title_and_when(raw_title: &str, raw_when: &str) -> (String, String) {
-        let title_trimmed = raw_title.trim();
-        let when_trimmed = raw_when.trim();
-
-        if !when_trimmed.is_empty() {
-            return (title_trimmed.to_string(), when_trimmed.to_string());
-        }
-
-        // Check for trailing @"quoted tag"
-        if let Some(rest) = title_trimmed.strip_suffix('"') {
-            if let Some(idx) = rest.rfind("@\"") {
-                let before = rest[..idx].trim_end();
-                let tag = rest[idx + 2..].trim();
-                let is_boundary = idx == 0
-                    || rest[..idx]
-                        .chars()
-                        .last()
-                        .map(|c| c.is_whitespace())
-                        .unwrap_or(true);
-                if is_boundary && !before.is_empty() && !tag.is_empty() {
-                    return (before.to_string(), tag.to_string());
-                }
-            }
-        }
-
-        // Check for trailing @Token (Unicode letters/digits/hyphens/underscores/slashes)
-        if let Some(last_ws) = title_trimmed.rfind(char::is_whitespace) {
-            let candidate = &title_trimmed[last_ws + 1..];
-            if let Some(tag) = candidate.strip_prefix('@') {
-                if !tag.is_empty() && !tag.contains('@') {
-                    let before = title_trimmed[..last_ws].trim_end();
-                    if !before.is_empty() {
-                        return (before.to_string(), tag.to_string());
-                    }
-                }
-            }
-        }
-
-        (title_trimmed.to_string(), String::new())
-    }
-
-    pub fn add_task(&mut self, raw_title: &str, raw_when: &str, horizon: Horizon) -> Option<u64> {
-        let (title, when_label) = Self::parse_title_and_when(raw_title, raw_when);
-        if title.is_empty() {
+    pub fn add_task_smart(
+        &mut self,
+        raw: &str,
+        manual_override: Option<Horizon>,
+        start_doing: bool,
+    ) -> Option<u64> {
+        let parsed = parse_smart_input(raw, manual_override);
+        if parsed.title.is_empty() {
             return None;
         }
         self.push_undo();
         let id = self.state.next_id;
         self.state.next_id += 1;
+        let status = if start_doing {
+            TaskStatus::Doing
+        } else {
+            TaskStatus::Todo
+        };
         let task = Task {
             id,
-            title,
-            horizon,
-            when_label,
+            title: parsed.title,
+            horizon: parsed.horizon,
+            when_label: parsed.when_label,
+            status,
             done: false,
             created_at: Self::now_secs(),
             completed_at: None,
         };
         self.state.tasks.insert(0, task);
-        self.status_toast = None;
+        self.status_toast = if start_doing {
+            Some("Agregada a En curso".to_string())
+        } else {
+            None
+        };
         Some(id)
     }
 
@@ -194,40 +469,57 @@ impl TodoStore {
         };
         self.push_undo();
         let task = &mut self.state.tasks[pos];
-        task.done = !task.done;
-        task.completed_at = if task.done { Some(Self::now_secs()) } else { None };
+        if task.status == TaskStatus::Done {
+            task.status = TaskStatus::Todo;
+            task.done = false;
+            task.completed_at = None;
+        } else {
+            task.status = TaskStatus::Done;
+            task.done = true;
+            task.completed_at = Some(Self::now_secs());
+        }
         self.status_toast = None;
         true
     }
 
-    pub fn edit_task(&mut self, id: u64, new_title: &str, new_when: &str) -> bool {
-        let (title, when_label) = Self::parse_title_and_when(new_title, new_when);
-        if title.is_empty() {
-            return false;
-        }
+    pub fn toggle_doing(&mut self, id: u64) -> bool {
         let Some(pos) = self.state.tasks.iter().position(|t| t.id == id) else {
             return false;
         };
-        if self.state.tasks[pos].title == title && self.state.tasks[pos].when_label == when_label {
-            return false;
-        }
         self.push_undo();
-        self.state.tasks[pos].title = title;
-        self.state.tasks[pos].when_label = when_label;
-        self.status_toast = None;
+        let task = &mut self.state.tasks[pos];
+        if task.status == TaskStatus::Doing {
+            task.status = TaskStatus::Todo;
+            task.done = false;
+            task.completed_at = None;
+            self.status_toast = None;
+        } else {
+            task.status = TaskStatus::Doing;
+            task.done = false;
+            task.completed_at = None;
+            self.status_toast = Some("En curso".to_string());
+        }
         true
     }
 
-    pub fn move_horizon(&mut self, id: u64, target_horizon: Horizon) -> bool {
+    pub fn edit_task_smart(&mut self, id: u64, raw: &str) -> bool {
         let Some(pos) = self.state.tasks.iter().position(|t| t.id == id) else {
             return false;
         };
-        if self.state.tasks[pos].horizon == target_horizon {
+        let cur_horizon = self.state.tasks[pos].horizon;
+        let parsed = parse_smart_input(raw, Some(cur_horizon));
+        if parsed.title.is_empty() {
+            return false;
+        }
+        if self.state.tasks[pos].title == parsed.title
+            && self.state.tasks[pos].when_label == parsed.when_label
+        {
             return false;
         }
         self.push_undo();
-        self.state.tasks[pos].horizon = target_horizon;
-        self.status_toast = Some(format!("Movida a {}", target_horizon.label()));
+        self.state.tasks[pos].title = parsed.title;
+        self.state.tasks[pos].when_label = parsed.when_label;
+        self.status_toast = None;
         true
     }
 
@@ -235,8 +527,14 @@ impl TodoStore {
         let Some(pos) = self.state.tasks.iter().position(|t| t.id == id) else {
             return false;
         };
+        self.push_undo();
         let target = self.state.tasks[pos].horizon.other();
-        self.move_horizon(id, target)
+        self.state.tasks[pos].horizon = target;
+        if self.state.tasks[pos].status == TaskStatus::Doing {
+            self.state.tasks[pos].status = TaskStatus::Todo;
+        }
+        self.status_toast = Some(format!("Movida a {}", target.label()));
+        true
     }
 
     pub fn delete_task(&mut self, id: u64) -> bool {
@@ -245,16 +543,16 @@ impl TodoStore {
         };
         self.push_undo();
         self.state.tasks.remove(pos);
-        self.status_toast = Some("Tarea eliminada (Ctrl+Z para deshacer)".to_string());
+        self.status_toast = Some("Eliminada · Ctrl+Z para deshacer".to_string());
         true
     }
 
-    pub fn clear_completed(&mut self, horizon_filter: Option<Horizon>) -> usize {
+    pub fn clear_completed(&mut self) -> usize {
         let count = self
             .state
             .tasks
             .iter()
-            .filter(|t| t.done && horizon_filter.map_or(true, |h| t.horizon == h))
+            .filter(|t| t.status == TaskStatus::Done)
             .count();
         if count == 0 {
             return 0;
@@ -262,39 +560,39 @@ impl TodoStore {
         self.push_undo();
         self.state
             .tasks
-            .retain(|t| !(t.done && horizon_filter.map_or(true, |h| t.horizon == h)));
-        self.status_toast = Some(format!("Se limpiaron {} completadas (Ctrl+Z para deshacer)", count));
+            .retain(|t| t.status != TaskStatus::Done);
+        self.status_toast = Some(format!("{} completadas limpiadas · Ctrl+Z", count));
         count
     }
 
     pub fn reorder_task(
         &mut self,
         id: u64,
+        target_status: TaskStatus,
         target_horizon: Horizon,
-        target_pending_index: usize,
+        target_index: usize,
     ) -> bool {
         let Some(src_pos) = self.state.tasks.iter().position(|t| t.id == id) else {
             return false;
         };
 
-        // Only pending tasks are reordered within pending lists
-        if self.state.tasks[src_pos].done {
-            return self.move_horizon(id, target_horizon);
-        }
+        let same_bucket = self.state.tasks[src_pos].status == target_status
+            && (target_status == TaskStatus::Doing
+                || self.state.tasks[src_pos].horizon == target_horizon);
 
-        // Compute current pending index if in same horizon
-        let same_horizon = self.state.tasks[src_pos].horizon == target_horizon;
-        let current_pending_idx = self
+        let cur_idx = self
             .state
             .tasks
             .iter()
-            .filter(|t| !t.done && t.horizon == target_horizon)
+            .filter(|t| {
+                t.status == target_status
+                    && (target_status == TaskStatus::Doing || t.horizon == target_horizon)
+            })
             .position(|t| t.id == id);
 
-        if same_horizon {
-            if let Some(cur) = current_pending_idx {
-                if cur == target_pending_index || cur + 1 == target_pending_index {
-                    // Dropping right before or right after itself is a no-op
+        if same_bucket {
+            if let Some(cur) = cur_idx {
+                if cur == target_index || cur + 1 == target_index {
                     return false;
                 }
             }
@@ -302,39 +600,37 @@ impl TodoStore {
 
         self.push_undo();
         let mut task = self.state.tasks.remove(src_pos);
-        task.horizon = target_horizon;
+        task.status = target_status;
+        task.done = target_status == TaskStatus::Done;
+        if target_status != TaskStatus::Doing {
+            task.horizon = target_horizon;
+        }
 
-        // Find insertion index in `self.state.tasks` corresponding to `target_pending_index`
-        let mut seen_pending = 0usize;
+        let effective_idx = if same_bucket {
+            if let Some(cur) = cur_idx {
+                if cur < target_index {
+                    target_index.saturating_sub(1)
+                } else {
+                    target_index
+                }
+            } else {
+                target_index
+            }
+        } else {
+            target_index
+        };
+
+        let mut seen = 0usize;
         let mut insert_pos = self.state.tasks.len();
         for (i, t) in self.state.tasks.iter().enumerate() {
-            if !t.done && t.horizon == target_horizon {
-                if seen_pending == target_pending_index {
+            let in_bucket = t.status == target_status
+                && (target_status == TaskStatus::Doing || t.horizon == target_horizon);
+            if in_bucket {
+                if seen == effective_idx {
                     insert_pos = i;
                     break;
                 }
-                seen_pending += 1;
-            }
-        }
-        // Adjust if moving downwards within same horizon? Since we already removed `task` from `src_pos`,
-        // `target_pending_index` was computed BEFORE removal. If same_horizon and cur < target_pending_index,
-        // the target slot shifted left by 1 after removal.
-        if same_horizon {
-            if let Some(cur) = current_pending_idx {
-                if cur < target_pending_index {
-                    let adjusted = target_pending_index.saturating_sub(1);
-                    let mut seen = 0usize;
-                    insert_pos = self.state.tasks.len();
-                    for (i, t) in self.state.tasks.iter().enumerate() {
-                        if !t.done && t.horizon == target_horizon {
-                            if seen == adjusted {
-                                insert_pos = i;
-                                break;
-                            }
-                            seen += 1;
-                        }
-                    }
-                }
+                seen += 1;
             }
         }
 
@@ -352,29 +648,45 @@ impl TodoStore {
         true
     }
 
-    pub fn pending_tasks(&self, horizon: Horizon) -> Vec<&Task> {
+    pub fn doing_tasks(&self) -> Vec<&Task> {
         self.state
             .tasks
             .iter()
-            .filter(|t| !t.done && t.horizon == horizon)
+            .filter(|t| t.status == TaskStatus::Doing)
             .collect()
     }
 
-    pub fn completed_tasks(&self, horizon: Horizon) -> Vec<&Task> {
+    pub fn todo_tasks(&self, horizon: Horizon) -> Vec<&Task> {
         self.state
             .tasks
             .iter()
-            .filter(|t| t.done && t.horizon == horizon)
+            .filter(|t| t.status == TaskStatus::Todo && t.horizon == horizon)
             .collect()
     }
 
-    pub fn pending_count(&self) -> usize {
-        self.state.tasks.iter().filter(|t| !t.done).count()
+    pub fn done_tasks(&self) -> Vec<&Task> {
+        self.state
+            .tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Done)
+            .collect()
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.state
+            .tasks
+            .iter()
+            .filter(|t| t.status != TaskStatus::Done)
+            .count()
     }
 
     #[allow(dead_code)]
-    pub fn completed_count(&self) -> usize {
-        self.state.tasks.iter().filter(|t| t.done).count()
+    pub fn done_count(&self) -> usize {
+        self.state
+            .tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Done)
+            .count()
     }
 
     pub fn find_task(&self, id: u64) -> Option<&Task> {
@@ -387,92 +699,80 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_title_and_when_extracts_at_tag_with_accents() {
-        let (t, w) = TodoStore::parse_title_and_when("Sacar a Mora @Hoy", "");
-        assert_eq!(t, "Sacar a Mora");
-        assert_eq!(w, "Hoy");
+    fn smart_spanish_capture_detects_horizons_and_strips_cues() {
+        let p1 = parse_smart_input("Sacar a Mora hoy", None);
+        assert_eq!(p1.title, "Sacar a Mora");
+        assert_eq!(p1.when_label, "Hoy");
+        assert_eq!(p1.horizon, Horizon::Short);
 
-        let (t2, w2) = TodoStore::parse_title_and_when("Leer año nuevo @Mañana", "");
-        assert_eq!(t2, "Leer año nuevo");
-        assert_eq!(w2, "Mañana");
+        let p2 = parse_smart_input("Libros para leer en enero", None);
+        assert_eq!(p2.title, "Libros para leer");
+        assert_eq!(p2.when_label, "Enero");
+        assert_eq!(p2.horizon, Horizon::Medium);
 
-        let (t3, w3) = TodoStore::parse_title_and_when("Libros para leer @\"En enero\"", "");
-        assert_eq!(t3, "Libros para leer");
-        assert_eq!(w3, "En enero");
+        let p3 = parse_smart_input("Ordenar escritorio @\"Fin de semana\"", None);
+        assert_eq!(p3.title, "Ordenar escritorio");
+        assert_eq!(p3.when_label, "Fin de semana");
+        assert_eq!(p3.horizon, Horizon::Short);
 
-        // Explicit when field overrides @tag parsing
-        let (t4, w4) = TodoStore::parse_title_and_when("Escribir a @juan", "Hoy");
-        assert_eq!(t4, "Escribir a @juan");
-        assert_eq!(w4, "Hoy");
+        // Manual override wins over inferred horizon
+        let p4 = parse_smart_input("Sacar a Mora hoy", Some(Horizon::Medium));
+        assert_eq!(p4.horizon, Horizon::Medium);
     }
 
     #[test]
-    fn add_toggle_edit_delete_and_undo() {
+    fn doing_todo_done_transitions_and_undo() {
         let mut store = TodoStore::new(AppState::default());
-        let id1 = store.add_task("Sacar a Mora @Hoy", "", Horizon::Short).unwrap();
-        let id2 = store.add_task("Leer Dune", "Enero", Horizon::Medium).unwrap();
+        let id1 = store.add_task_smart("Sacar a Mora hoy", None, false).unwrap();
+        let id2 = store.add_task_smart("Leer Dune en enero", None, true).unwrap();
 
-        assert_eq!(store.pending_count(), 2);
-        assert_eq!(store.pending_tasks(Horizon::Short).len(), 1);
-        assert_eq!(store.pending_tasks(Horizon::Medium).len(), 1);
+        assert_eq!(store.doing_tasks().len(), 1);
+        assert_eq!(store.doing_tasks()[0].id, id2);
+        assert_eq!(store.todo_tasks(Horizon::Short).len(), 1);
+
+        assert!(store.toggle_doing(id1));
+        assert_eq!(store.doing_tasks().len(), 2);
 
         assert!(store.toggle_done(id1));
-        assert_eq!(store.pending_count(), 1);
-        assert_eq!(store.completed_count(), 1);
+        assert_eq!(store.doing_tasks().len(), 1);
+        assert_eq!(store.done_count(), 1);
 
-        assert!(store.edit_task(id2, "Leer Dune y El Mesías", "Enero 2027"));
-        let t2 = store.find_task(id2).unwrap();
-        assert_eq!(t2.title, "Leer Dune y El Mesías");
-        assert_eq!(t2.when_label, "Enero 2027");
-
-        assert!(store.delete_task(id2));
-        assert_eq!(store.pending_count(), 0);
-
-        // Undo delete
         assert!(store.undo());
-        assert_eq!(store.pending_count(), 1);
-        assert_eq!(store.find_task(id2).unwrap().title, "Leer Dune y El Mesías");
-
-        // Undo edit
-        assert!(store.undo());
-        assert_eq!(store.find_task(id2).unwrap().title, "Leer Dune");
+        assert_eq!(store.doing_tasks().len(), 2);
+        assert_eq!(store.done_count(), 0);
     }
 
     #[test]
-    fn reorder_within_and_across_horizons() {
-        let mut store = TodoStore::new(AppState::default());
-        let id1 = store.add_task("T1", "", Horizon::Short).unwrap();
-        let id2 = store.add_task("T2", "", Horizon::Short).unwrap();
-        let id3 = store.add_task("T3", "", Horizon::Short).unwrap();
-        // Insertion order at index 0 -> [T3, T2, T1]
-        let order: Vec<u64> = store.pending_tasks(Horizon::Short).iter().map(|t| t.id).collect();
-        assert_eq!(order, vec![id3, id2, id1]);
-
-        // Move T3 (index 0) to end (index 3)
-        assert!(store.reorder_task(id3, Horizon::Short, 3));
-        let order2: Vec<u64> = store.pending_tasks(Horizon::Short).iter().map(|t| t.id).collect();
-        assert_eq!(order2, vec![id2, id1, id3]);
-
-        // Drag T1 across to Medium at index 0
-        assert!(store.reorder_task(id1, Horizon::Medium, 0));
-        assert_eq!(store.pending_tasks(Horizon::Short).len(), 2);
-        assert_eq!(store.pending_tasks(Horizon::Medium).len(), 1);
-        assert_eq!(store.pending_tasks(Horizon::Medium)[0].id, id1);
+    fn legacy_done_bool_migrates_to_status_done() {
+        let legacy = AppState {
+            tasks: vec![Task {
+                id: 1,
+                title: "Vieja tarea".to_string(),
+                horizon: Horizon::Short,
+                when_label: String::new(),
+                status: TaskStatus::Todo,
+                done: true,
+                created_at: 0,
+                completed_at: None,
+            }],
+            ..AppState::default()
+        };
+        let store = TodoStore::new(legacy);
+        assert_eq!(store.done_count(), 1);
+        assert_eq!(store.active_count(), 0);
+        assert_eq!(store.find_task(1).unwrap().status, TaskStatus::Done);
     }
 
     #[test]
-    fn clear_completed_and_undo_cap() {
+    fn reorder_between_todo_and_doing() {
         let mut store = TodoStore::new(AppState::default());
-        for i in 0..60 {
-            let id = store.add_task(&format!("Task {}", i), "", Horizon::Short).unwrap();
-            if i < 3 {
-                store.toggle_done(id);
-            }
-        }
-        assert_eq!(store.completed_count(), 3);
-        assert_eq!(store.clear_completed(Some(Horizon::Medium)), 0);
-        assert_eq!(store.clear_completed(Some(Horizon::Short)), 3);
-        assert_eq!(store.completed_count(), 0);
-        assert!(store.undo_stack.len() <= MAX_UNDO);
+        let id1 = store.add_task_smart("T1", Some(Horizon::Short), false).unwrap();
+        let id2 = store.add_task_smart("T2", Some(Horizon::Short), false).unwrap();
+
+        assert!(store.reorder_task(id1, TaskStatus::Doing, Horizon::Short, 0));
+        assert_eq!(store.doing_tasks().len(), 1);
+        assert_eq!(store.doing_tasks()[0].id, id1);
+        assert_eq!(store.todo_tasks(Horizon::Short).len(), 1);
+        assert_eq!(store.todo_tasks(Horizon::Short)[0].id, id2);
     }
 }

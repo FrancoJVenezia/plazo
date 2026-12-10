@@ -122,7 +122,12 @@ impl Drop for MemCanvas {
 }
 
 pub fn create_ui_font(height_px: i32, weight: i32, strikeout: bool) -> UiFont {
-    let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+    let family = if (550..=650).contains(&weight) {
+        "Segoe UI Semibold\0"
+    } else {
+        "Segoe UI\0"
+    };
+    let face: Vec<u16> = family.encode_utf16().collect();
     let hfont = unsafe {
         CreateFontW(
             -height_px.abs(),
@@ -331,9 +336,76 @@ impl GpCanvas {
     }
 
     pub fn draw_checkmark(&self, cx: f32, cy: f32, size: f32, color: Color, stroke_w: f32) {
+        self.draw_checkmark_progress(cx, cy, size, color, stroke_w, 1.0);
+    }
+
+    pub fn draw_checkmark_progress(
+        &self,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        color: Color,
+        stroke_w: f32,
+        progress: f32,
+    ) {
+        let p = progress.clamp(0.0, 1.0);
+        if p <= 0.01 {
+            return;
+        }
         let s = size * 0.5;
-        self.draw_round_line(cx - s * 0.72, cy + s * 0.05, cx - s * 0.16, cy + s * 0.62, color, stroke_w);
-        self.draw_round_line(cx - s * 0.16, cy + s * 0.62, cx + s * 0.78, cy - s * 0.52, color, stroke_w);
+        let x0 = cx - s * 0.72;
+        let y0 = cy + s * 0.05;
+        let x1 = cx - s * 0.16;
+        let y1 = cy + s * 0.62;
+        let x2 = cx + s * 0.78;
+        let y2 = cy - s * 0.52;
+
+        if p <= 0.42 {
+            let t = p / 0.42;
+            self.draw_round_line(x0, y0, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, color, stroke_w);
+        } else {
+            let t = (p - 0.42) / 0.58;
+            self.draw_round_line(x0, y0, x1, y1, color, stroke_w);
+            self.draw_round_line(x1, y1, x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, color, stroke_w);
+        }
+    }
+
+    pub fn draw_play_icon(&self, cx: f32, cy: f32, radius: f32, color: Color, stroke_w: f32) {
+        let x0 = cx - radius * 0.45;
+        let x1 = cx + radius * 0.68;
+        let y_top = cy - radius * 0.65;
+        let y_bot = cy + radius * 0.65;
+        self.draw_round_line(x0, y_top, x1, cy, color, stroke_w);
+        self.draw_round_line(x1, cy, x0, y_bot, color, stroke_w);
+        self.draw_round_line(x0, y_bot, x0, y_top, color, stroke_w);
+    }
+
+    pub fn draw_pause_icon(&self, cx: f32, cy: f32, radius: f32, color: Color, stroke_w: f32) {
+        let dx = radius * 0.36;
+        let dy = radius * 0.58;
+        self.draw_round_line(cx - dx, cy - dy, cx - dx, cy + dy, color, stroke_w);
+        self.draw_round_line(cx + dx, cy - dy, cx + dx, cy + dy, color, stroke_w);
+    }
+
+    pub fn draw_chevron(&self, cx: f32, cy: f32, radius: f32, expanded: bool, color: Color, stroke_w: f32) {
+        if expanded {
+            self.draw_round_line(cx - radius * 0.6, cy - radius * 0.25, cx, cy + radius * 0.35, color, stroke_w);
+            self.draw_round_line(cx, cy + radius * 0.35, cx + radius * 0.6, cy - radius * 0.25, color, stroke_w);
+        } else {
+            self.draw_round_line(cx - radius * 0.25, cy - radius * 0.6, cx + radius * 0.35, cy, color, stroke_w);
+            self.draw_round_line(cx + radius * 0.35, cy, cx - radius * 0.25, cy + radius * 0.6, color, stroke_w);
+        }
+    }
+
+    pub fn draw_return_icon(&self, cx: f32, cy: f32, radius: f32, color: Color, stroke_w: f32) {
+        let rx = cx + radius * 0.6;
+        let lx = cx - radius * 0.55;
+        let ty = cy - radius * 0.45;
+        let by = cy + radius * 0.32;
+        self.draw_round_line(rx, ty, rx, by, color, stroke_w);
+        self.draw_round_line(rx, by, lx, by, color, stroke_w);
+        self.draw_round_line(lx + radius * 0.35, by - radius * 0.32, lx, by, color, stroke_w);
+        self.draw_round_line(lx + radius * 0.35, by + radius * 0.32, lx, by, color, stroke_w);
     }
 
     pub fn draw_plus_icon(&self, cx: f32, cy: f32, radius: f32, color: Color, stroke_w: f32) {
@@ -361,6 +433,7 @@ impl GpCanvas {
         self.draw_round_line(cx - w + arrow, y2 + arrow, cx - w, y2, color, stroke_w);
     }
 
+    #[allow(dead_code)]
     pub fn draw_edit_icon(&self, cx: f32, cy: f32, radius: f32, color: Color, stroke_w: f32) {
         let r = radius * 0.85;
         // Minimal pencil diagonal + tip

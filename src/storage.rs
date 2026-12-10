@@ -28,9 +28,9 @@ pub fn resolve_data_path() -> PathBuf {
 }
 
 pub fn load_state(path: &Path) -> AppState {
-    match fs::read_to_string(path) {
+    let mut state = match fs::read_to_string(path) {
         Ok(contents) => match serde_json::from_str::<AppState>(&contents) {
-            Ok(state) => state,
+            Ok(s) => s,
             Err(_) => AppState {
                 theme: detect_system_theme(),
                 ..AppState::default()
@@ -40,7 +40,9 @@ pub fn load_state(path: &Path) -> AppState {
             theme: detect_system_theme(),
             ..AppState::default()
         },
-    }
+    };
+    state.migrate_legacy();
+    state
 }
 
 pub fn save_state(path: &Path, state: &AppState) -> Result<(), String> {
@@ -91,7 +93,7 @@ pub fn save_state(path: &Path, state: &AppState) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Horizon, TodoStore};
+    use crate::model::TodoStore;
 
     #[test]
     fn round_trip_save_and_load_atomic() {
@@ -101,15 +103,15 @@ mod tests {
         let path = dir.join("tasks.json");
 
         let mut store = TodoStore::new(AppState::default());
-        store.add_task("Sacar a Mora", "Hoy", Horizon::Short);
-        store.add_task("Leer libros", "Enero", Horizon::Medium);
+        store.add_task_smart("Sacar a Mora hoy", None, false);
+        store.add_task_smart("Leer libros en enero", None, false);
 
         save_state(&path, &store.state).unwrap();
         assert!(path.exists());
         assert!(!path.with_extension("json.tmp").exists());
 
         // Overwrite with updated state
-        store.add_task("Comprar café", "Hoy", Horizon::Short);
+        store.add_task_smart("Comprar café", None, false);
         save_state(&path, &store.state).unwrap();
 
         let loaded = load_state(&path);
