@@ -15,7 +15,11 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     GdiplusStartupInput, GpBrush, GpGraphics, GpPath, GpPen, GpSolidFill, LineCapRound,
     SmoothingModeAntiAlias, UnitPixel,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateIconFromResourceEx, CreateIconIndirect, HICON, ICONINFO, LR_DEFAULTCOLOR,
+};
+
+const EMBEDDED_ICO: &[u8] = include_bytes!("../assets/plazo.ico");
 
 pub struct GdiPlusGuard {
     token: usize,
@@ -432,7 +436,61 @@ impl Drop for GpCanvas {
     }
 }
 
+fn load_embedded_icon(size: i32) -> HICON {
+    if EMBEDDED_ICO.len() < 6 {
+        return std::ptr::null_mut();
+    }
+    let count = u16::from_le_bytes([EMBEDDED_ICO[4], EMBEDDED_ICO[5]]) as usize;
+    if EMBEDDED_ICO.len() < 6 + count * 16 {
+        return std::ptr::null_mut();
+    }
+    let target_byte = if size >= 256 { 0u8 } else { size as u8 };
+
+    let mut chosen: Option<(usize, usize)> = None;
+    for i in 0..count {
+        let base = 6 + i * 16;
+        let w = EMBEDDED_ICO[base];
+        let bytes_in_res = u32::from_le_bytes([
+            EMBEDDED_ICO[base + 8],
+            EMBEDDED_ICO[base + 9],
+            EMBEDDED_ICO[base + 10],
+            EMBEDDED_ICO[base + 11],
+        ]) as usize;
+        let offset = u32::from_le_bytes([
+            EMBEDDED_ICO[base + 12],
+            EMBEDDED_ICO[base + 13],
+            EMBEDDED_ICO[base + 14],
+            EMBEDDED_ICO[base + 15],
+        ]) as usize;
+
+        if offset.saturating_add(bytes_in_res) <= EMBEDDED_ICO.len() && w == target_byte {
+            chosen = Some((offset, bytes_in_res));
+            break;
+        }
+    }
+
+    let Some((offset, len)) = chosen else {
+        return std::ptr::null_mut();
+    };
+    let slice = &EMBEDDED_ICO[offset..offset + len];
+    unsafe {
+        CreateIconFromResourceEx(
+            slice.as_ptr(),
+            slice.len() as u32,
+            1,
+            0x00030000,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        )
+    }
+}
+
 pub fn create_app_icon(size: i32) -> HICON {
+    let embedded = load_embedded_icon(size);
+    if !embedded.is_null() {
+        return embedded;
+    }
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -523,5 +581,23 @@ pub fn create_app_icon(size: i32) -> HICON {
         DeleteObject(mask_bmp as HGDIOBJ);
         DeleteDC(hdc);
         hicon
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
+
+    #[test]
+    fn embedded_icon_loads_32_and_16() {
+        let h32 = create_app_icon(32);
+        assert!(!h32.is_null());
+        let h16 = create_app_icon(16);
+        assert!(!h16.is_null());
+        unsafe {
+            DestroyIcon(h32);
+            DestroyIcon(h16);
+        }
     }
 }
