@@ -130,6 +130,7 @@ impl AppLayout {
         scroll: i32,
         chip_text: &str,
         has_input_text: bool,
+        measure_text_h: &dyn Fn(&str, i32, bool) -> i32,
     ) -> Self {
         let s = |d: i32| scale(d, dpi);
         let outer_pad = s(22);
@@ -273,10 +274,11 @@ impl AppLayout {
                 count: doing.len(),
             });
             cur_y += hdr_h + s(6);
-            let row_h = s(52);
+            let min_h = s(52);
             for t in &doing {
-                rows.push(Self::build_row(t, content_x, cur_y, content_w, row_h, dpi));
-                cur_y += row_h + s(6);
+                let row = Self::build_row(t, content_x, cur_y, content_w, min_h, dpi, measure_text_h);
+                cur_y += row.row_rect.h + s(6);
+                rows.push(row);
             }
             cur_y += s(10);
         }
@@ -289,10 +291,11 @@ impl AppLayout {
                 count: short_todos.len(),
             });
             cur_y += hdr_h + s(4);
-            let row_h = s(46);
+            let min_h = s(46);
             for t in &short_todos {
-                rows.push(Self::build_row(t, content_x, cur_y, content_w, row_h, dpi));
-                cur_y += row_h + s(4);
+                let row = Self::build_row(t, content_x, cur_y, content_w, min_h, dpi, measure_text_h);
+                cur_y += row.row_rect.h + s(4);
+                rows.push(row);
             }
             cur_y += s(10);
         }
@@ -305,10 +308,11 @@ impl AppLayout {
                 count: medium_todos.len(),
             });
             cur_y += hdr_h + s(4);
-            let row_h = s(46);
+            let min_h = s(46);
             for t in &medium_todos {
-                rows.push(Self::build_row(t, content_x, cur_y, content_w, row_h, dpi));
-                cur_y += row_h + s(4);
+                let row = Self::build_row(t, content_x, cur_y, content_w, min_h, dpi, measure_text_h);
+                cur_y += row.row_rect.h + s(4);
+                rows.push(row);
             }
             cur_y += s(10);
         }
@@ -336,10 +340,11 @@ impl AppLayout {
             cur_y += ch_h + s(4);
 
             if store.state.show_completed {
-                let done_h = s(42);
+                let min_h = s(42);
                 for t in &done_list {
-                    rows.push(Self::build_row(t, content_x, cur_y, content_w, done_h, dpi));
-                    cur_y += done_h + s(4);
+                    let row = Self::build_row(t, content_x, cur_y, content_w, min_h, dpi, measure_text_h);
+                    cur_y += row.row_rect.h + s(4);
+                    rows.push(row);
                 }
             }
         }
@@ -372,15 +377,22 @@ impl AppLayout {
         }
     }
 
-    fn build_row(task: &Task, x: i32, y: i32, w: i32, h: i32, dpi: i32) -> TaskRowLayout {
+    fn build_row(
+        task: &Task,
+        x: i32,
+        y: i32,
+        w: i32,
+        min_h: i32,
+        dpi: i32,
+        measure_text_h: &dyn Fn(&str, i32, bool) -> i32,
+    ) -> TaskRowLayout {
         let s = |d: i32| scale(d, dpi);
-        let row_rect = Rect::new(x, y, w, h);
 
         let cb_size = s(22);
-        let checkbox_rect = Rect::new(x + s(12), y + (h - cb_size) / 2, cb_size, cb_size);
+        let checkbox_rect = Rect::new(x + s(12), y + (min_h - cb_size) / 2, cb_size, cb_size);
 
         let btn_size = s(26);
-        let btn_y = y + (h - btn_size) / 2;
+        let btn_y = y + (min_h - btn_size) / 2;
         let delete_rect = Rect::new(x + w - s(10) - btn_size, btn_y, btn_size, btn_size);
 
         let (swap_rect, doing_rect) = if task.status == TaskStatus::Doing {
@@ -398,7 +410,7 @@ impl AppLayout {
             let pill_h = s(22);
             let px = right_limit - pill_w;
             if px > checkbox_rect.right() + s(70) {
-                Some(Rect::new(px, y + (h - pill_h) / 2, pill_w, pill_h))
+                Some(Rect::new(px, y + (min_h - pill_h) / 2, pill_w, pill_h))
             } else {
                 None
             }
@@ -408,7 +420,14 @@ impl AppLayout {
 
         let text_left = checkbox_rect.right() + s(12);
         let text_right = when_rect.map(|r| r.x - s(8)).unwrap_or(right_limit);
-        let text_rect = Rect::new(text_left, y + s(4), (text_right - text_left).max(20), h - s(8));
+        let text_w = (text_right - text_left).max(40);
+        let measured_h = measure_text_h(&task.title, text_w, task.is_done());
+        let pad_v = s(12);
+        let row_h = min_h.max(measured_h + pad_v * 2);
+        let text_y = y + (row_h - measured_h) / 2;
+
+        let row_rect = Rect::new(x, y, w, row_h);
+        let text_rect = Rect::new(text_left, text_y, text_w, measured_h);
 
         TaskRowLayout {
             task_id: task.id,
@@ -482,5 +501,34 @@ impl AppLayout {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::AppState;
+
+    #[test]
+    fn long_multiline_task_expands_row_height() {
+        let mut store = TodoStore::new(AppState::default());
+        let short_id = store.add_task_smart("Sacar a Mora", Some(Horizon::Short), false).unwrap();
+        let long_id = store
+            .add_task_smart(
+                "Leer los tres tomos completos de la saga de ciencia ficción antes de fin de mes",
+                Some(Horizon::Short),
+                false,
+            )
+            .unwrap();
+
+        let layout = AppLayout::compute(560, 680, 96, &store, 0, "Auto · Pronto", false, &|text, max_w, _| {
+            let approx_chars_per_line = (max_w / 8).max(1) as usize;
+            let lines = (text.chars().count() + approx_chars_per_line - 1) / approx_chars_per_line;
+            (lines.max(1) as i32) * 20
+        });
+
+        let short_row = layout.rows.iter().find(|r| r.task_id == short_id).unwrap();
+        let long_row = layout.rows.iter().find(|r| r.task_id == long_id).unwrap();
+        assert!(long_row.row_rect.h > short_row.row_rect.h);
     }
 }

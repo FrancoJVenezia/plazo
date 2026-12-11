@@ -1,6 +1,7 @@
 use crate::anim::{ease_out_cubic, AnimEngine};
 use crate::gdi::{
-    create_app_icon, create_ui_font, draw_text, GpCanvas, MemCanvas, UiBrush, UiFont,
+    create_app_icon, create_ui_font, draw_text, draw_wrapped_text, measure_wrapped_text_height,
+    GpCanvas, MemCanvas, UiBrush, UiFont,
 };
 use crate::layout::{scale, AppLayout, HitTarget, SectionKind};
 use crate::model::{parse_smart_input, FilterView, Horizon, TaskStatus, ThemeMode, TodoStore};
@@ -31,13 +32,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
-    ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HICON, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLEAR,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CUT, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_PASTE, WM_RBUTTONDOWN, WM_SETFONT,
-    WM_SETFOCUS, WM_SETTEXT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, GWLP_USERDATA, GWLP_WNDPROC, HICON, IDC_ARROW,
+    IDC_HAND, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, WM_CHAR, WM_CLEAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CUT,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_PASTE, WM_RBUTTONDOWN, WM_SETFONT, WM_SETFOCUS, WM_SETTEXT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 const ID_EDIT_TITLE: usize = 101;
@@ -159,7 +160,20 @@ impl AppController {
         let brush_input = UiBrush::new(theme.input_bg);
         let brush_surface = UiBrush::new(theme.surface);
         let anim = AnimEngine::new(&store);
-        let layout = AppLayout::compute(560, 680, dpi, &store, 0, "Auto · Pronto", false);
+        let body_font = fonts.body.0;
+        let strike_font = fonts.body_strike.0;
+        let layout = AppLayout::compute(
+            560,
+            680,
+            dpi,
+            &store,
+            0,
+            "Auto · Pronto",
+            false,
+            &|text, max_w, is_done| {
+                measure_wrapped_text_height(if is_done { strike_font } else { body_font }, text, max_w)
+            },
+        );
 
         Self {
             hwnd,
@@ -246,8 +260,22 @@ impl AppController {
         let (chip_text, _, _) = self.live_chip_info();
         let has_text = !self.input_text.trim().is_empty();
         let scroll_i = self.anim.scroll_current.round() as i32;
+        let body_font = self.fonts.body.0;
+        let strike_font = self.fonts.body_strike.0;
+        let measure = |text: &str, max_w: i32, is_done: bool| -> i32 {
+            measure_wrapped_text_height(if is_done { strike_font } else { body_font }, text, max_w)
+        };
 
-        let mut layout = AppLayout::compute(w, h, self.dpi, &self.store, scroll_i, &chip_text, has_text);
+        let mut layout = AppLayout::compute(
+            w,
+            h,
+            self.dpi,
+            &self.store,
+            scroll_i,
+            &chip_text,
+            has_text,
+            &measure,
+        );
 
         let clamped_target = self.anim.scroll_target.clamp(0.0, layout.max_scroll as f32);
         self.anim.scroll_target = clamped_target;
@@ -262,6 +290,7 @@ impl AppController {
                 clamped_cur.round() as i32,
                 &chip_text,
                 has_text,
+                &measure,
             );
         }
 
@@ -274,13 +303,12 @@ impl AppController {
             if let Some(tid) = self.editing_task_id {
                 if let Some(row) = self.layout.rows.iter().find(|r| r.task_id == tid) {
                     let ir = row.text_rect;
-                    let pad_y = scale(4, self.dpi);
                     MoveWindow(
                         self.edit_inline,
                         ir.x,
-                        ir.y + pad_y,
+                        ir.y,
                         ir.w.max(60),
-                        (ir.h - pad_y * 2).max(20),
+                        ir.h.max(22),
                         1,
                     );
                 } else {
@@ -363,13 +391,12 @@ impl AppController {
         set_edit_text(self.edit_inline, &initial);
         unsafe {
             let ir = row.text_rect;
-            let pad_y = scale(4, self.dpi);
             MoveWindow(
                 self.edit_inline,
                 ir.x,
-                ir.y + pad_y,
+                ir.y,
                 ir.w.max(60),
-                (ir.h - pad_y * 2).max(20),
+                ir.h.max(22),
                 1,
             );
             ShowWindow(self.edit_inline, SW_SHOW);
@@ -1051,23 +1078,22 @@ impl AppController {
                 gp.stroke_circle(cb_cx, cb_cy, cb_rad, ring_col, 1.6);
             }
 
-            // Task title
+            // Task title (multi-line wrapped, never truncated)
             if self.editing_task_id != Some(r.task_id) {
                 let title_col = if is_done {
                     t.text_done
                 } else {
                     t.text.with_alpha((appear_ease * 255.0).round() as u8)
                 };
-                draw_text(
+                draw_wrapped_text(
                     mem.hdc,
                     if is_done { self.fonts.body_strike.0 } else { self.fonts.body.0 },
                     &task.title,
                     r.text_rect.x,
                     r.text_rect.y + slide_y,
                     r.text_rect.right(),
-                    r.text_rect.bottom() + slide_y,
+                    r.text_rect.bottom() + slide_y + scale(8, self.dpi),
                     title_col,
-                    DT_LEFT,
                 );
             }
 
@@ -1313,7 +1339,7 @@ fn draw_placeholder_if_empty(hwnd: HWND, ctrl: &AppController) {
         draw_text(
             hdc,
             ctrl.fonts.body.0,
-            "Escribí una tarea... (ej: Sacar a Mora hoy, Leer en enero)",
+            "Nueva tarea... (ej: Sacar a Mora hoy)",
             rc.left + 1,
             rc.top,
             rc.right,
@@ -1517,7 +1543,7 @@ unsafe extern "system" fn wnd_proc(
                 0,
                 edit_cls.as_ptr(),
                 empty.as_ptr(),
-                WS_CHILD | ES_AUTOHSCROLL as u32,
+                WS_CHILD | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32,
                 0,
                 0,
                 100,

@@ -4,8 +4,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
     DeleteDC, DeleteObject, DrawTextW, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH,
-    HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, RGBQUAD, TRANSPARENT,
+    DIB_RGB_COLORS, DT_CALCRECT, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, RGBQUAD, TRANSPARENT,
 };
 use windows_sys::Win32::Graphics::GdiPlus::{
     GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreatePen1,
@@ -147,6 +148,68 @@ pub fn create_ui_font(height_px: i32, weight: i32, strikeout: bool) -> UiFont {
         )
     };
     UiFont(hfont)
+}
+
+pub fn measure_wrapped_text_height(font: HFONT, text: &str, max_width: i32) -> i32 {
+    if text.is_empty() {
+        return 20;
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: max_width.max(1),
+        bottom: 0,
+    };
+    unsafe {
+        let hdc = CreateCompatibleDC(std::ptr::null_mut());
+        let old_font = SelectObject(hdc, font as HGDIOBJ);
+        DrawTextW(
+            hdc,
+            wide.as_ptr(),
+            wide.len() as i32,
+            &mut rect,
+            DT_CALCRECT | DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old_font);
+        DeleteDC(hdc);
+    }
+    (rect.bottom - rect.top).max(16)
+}
+
+pub fn draw_wrapped_text(
+    hdc: HDC,
+    font: HFONT,
+    text: &str,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    color: Color,
+) {
+    if right <= left || bottom <= top {
+        return;
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut rect = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    unsafe {
+        let old_font = SelectObject(hdc, font as HGDIOBJ);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, color.to_colorref() as COLORREF);
+        DrawTextW(
+            hdc,
+            wide.as_ptr(),
+            wide.len() as i32,
+            &mut rect,
+            DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old_font);
+    }
 }
 
 pub fn draw_text(
